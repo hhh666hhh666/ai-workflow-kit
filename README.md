@@ -54,6 +54,7 @@ ai-workflow-kit/
 ├── scripts/tests/kit.test.mjs                    # 工具包自检与三场景端到端仿真测试
 └── skills/setup-ai-workflow/
     ├── SKILL.md                                  # 主执行流程
+    ├── kit.json                                  # 技能独立版本与清单 schema 版本（支持单目录挂载）
     ├── references/                               # existing / greenfield / upgrade / agent-adapters
     └── resources/
         ├── base-skills/                          # 4 个 MIT 上游基础技能

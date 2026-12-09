@@ -11,7 +11,7 @@
 
 ## 每次改动
 
-1. 从最新的 `{{DEFAULT_BRANCH}}` 新开分支，在 git worktree 里开发；主仓库目录留在 `{{DEFAULT_BRANCH}}`。新工作依赖未合并分支时开叠加 PR，步骤见 [stacked-prs.md]({{WORKFLOW_DIR}}/handbook/stacked-prs.md)。
+1. 从最新的 `{{DEFAULT_BRANCH}}` 新开分支，在 git worktree 里开发；主仓库目录留在 `{{DEFAULT_BRANCH}}`。{{STACKED_PR_RULE}}
 2. 一件事一个分支、一个 PR；文档大改与功能代码分开提。
 3. 提交前必须运行并通过以下检查：
 {{PRE_COMMIT_CHECKS}}

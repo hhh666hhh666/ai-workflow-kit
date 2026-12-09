@@ -50,7 +50,15 @@
 | `multi-account` | 安装 `handbook/pr-comments.md` 与 `review.md`、`review-reply.md`、`merge.md`（精简掉共用账号 Reaction 查未读命令，保留原生 `gh pr review` 与 `--match-head-commit`） | 写入原生 PR Review 规范与合并前校验受审头提交要求 | 合并仍建议校验受审 head SHA，防止审阅后新增提交被静默合入 |
 | `none` | 不安装 `pr-comments.md` 与 `review.md` / `review-reply.md` / `merge.md`（除非开发者额外勾选） | 仅保留「提交、推送与合并前由维护者确认」一条，删去多端评论、Reaction 表情已阅与跨端交换目录段落 | 适配单人单端极简开发场景 |
 
-### 叠加 PR 开关（可选）
+### 叠加 PR 开关（`enableStackedPrs`）与跨产物统一裁剪
 
-- 启用叠加 PR 时安装 `handbook/stacked-prs.md`，并在其中强调：下层以合并提交合入且保留分支、修改上层 PR 目标分支（base）至 `{{DEFAULT_BRANCH}}` 时必须复核比较基线与受影响 diff、改完 base 后再删下层分支。
-- 未启用叠加 PR 时，不安装 `stacked-prs.md`，同时从 `AGENTS.md` 和索引文档中移除对其的引用链接，避免产生断链。
+`reviewMode` 与 `enableStackedPrs` 这组开关必须**同步驱动所有模板中的条件占位符**，严禁只删文件却留下手册或文档地图中的悬空链接：
+
+| 模板文件 | 占位符 | `reviewMode !== "none"` 且 `enableStackedPrs = true` | `reviewMode !== "none"` 且 `enableStackedPrs = false` | `reviewMode === "none"`（关闭审阅） |
+| :--- | :--- | :--- | :--- | :--- |
+| `AGENTS.md` | `{{STACKED_PR_RULE}}` | 填入叠加 PR 规则与 `stacked-prs.md` 链接 | 置空 | 置空 |
+| `handbook/pr-comments.md` | `{{STACKED_PR_NOTE}}` | 填入「叠加 PR 的下层分支改用创建合并提交并保留分支，步骤见 `[stacked-prs.md](stacked-prs.md)`。」 | 置空（绝不保留 `stacked-prs.md` 链接） | 不安装本文件 |
+| `docs-README.md` | `{{HANDBOOK_MAP_ROWS}}`、`{{WORKFLOW_SOURCE_ROWS}}`、`{{TEMPLATE_MAP_LINKS}}` | 均含 `pr-comments.md`、`stacked-prs.md` 及 `review`/`review-reply`/`merge`/`adr` | 仅含 `pr-comments.md` 及 `review`/`review-reply`/`merge`/`adr`，移除 `stacked-prs.md` 行 | 移除审阅与叠加手册行，模板行仅保留 `adr.md`（及实际安装的额外模板） |
+| `workflow-README.md` | `{{WORKFLOW_HANDBOOK_LINKS}}`、`{{WORKFLOW_TEMPLATE_LINKS}}` | 均含 `pr-comments.md`、`stacked-prs.md` 及审阅+ADR 模板 | 仅含 `pr-comments.md` 及审阅+ADR 模板 | 省略审阅与叠加手册链接，模板仅列实际安装的 `adr.md` 等 |
+
+- 启用叠加 PR 时在 `handbook/stacked-prs.md` 中强调：下层以合并提交合入且保留分支、修改上层 PR 目标分支（base）至 `{{DEFAULT_BRANCH}}` 时必须复核比较基线与受影响 diff、改完 base 后再删下层分支。

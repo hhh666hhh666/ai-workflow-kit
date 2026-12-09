@@ -6,6 +6,7 @@
  *   node <scriptsDir>/check-docs.mjs
  *   node <scriptsDir>/check-docs.mjs --config <配置文件>
  *   node <scriptsDir>/check-docs.mjs --diff-base <git-ref>   按相对 ref 的新增改动做增量密钥阻断
+ *   node <scriptsDir>/check-docs.mjs --staged                仅扫描暂存区内容与暂存改动
  *   node <scriptsDir>/check-docs.mjs --root <仓库根目录>
  */
 import { execFileSync } from 'node:child_process';
@@ -48,11 +49,69 @@ export function findRepoRoot(startDir = SCRIPT_DIR, explicitRoot = null) {
   return path.resolve(startDir, '..');
 }
 
+/** 严格执行 Git 命令，失败时抛出带 stderr 的明确错误，不静默吞错。 */
+function gitExec(root, args, options = {}) {
+  try {
+    return execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
+      cwd: root,
+      encoding: options.buffer ? undefined : 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (err) {
+    const stderr = (err.stderr ? err.stderr.toString('utf8') : err.message).trim();
+    throw new Error(`Git 命令失败（git ${args.join(' ')}）：${stderr}`);
+  }
+}
+
+function gitHasCommit(root, ref) {
+  try {
+    execFileSync('git', ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], {
+      cwd: root,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 解码 Git diff 中可能被 C-style 引号包裹的路径（兼容中文八进制转义、空格与双引号）。 */
+export function unquoteGitPath(raw) {
+  const s = raw.trim();
+  if (!(s.startsWith('"') && s.endsWith('"'))) return s;
+  const inner = s.slice(1, -1);
+  const bytes = [];
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch !== '\\') {
+      bytes.push(...Buffer.from(ch, 'utf8'));
+      continue;
+    }
+    const next = inner[++i];
+    if (next === undefined) break;
+    if (next >= '0' && next <= '7') {
+      let oct = next;
+      for (let k = 0; k < 2 && i + 1 < inner.length && inner[i + 1] >= '0' && inner[i + 1] <= '7'; k++) {
+        oct += inner[++i];
+      }
+      bytes.push(Number.parseInt(oct, 8));
+    } else if (next === 'n') bytes.push(0x0a);
+    else if (next === 'r') bytes.push(0x0d);
+    else if (next === 't') bytes.push(0x09);
+    else if (next === 'b') bytes.push(0x08);
+    else if (next === 'f') bytes.push(0x0c);
+    else if (next === 'a') bytes.push(0x07);
+    else if (next === 'v') bytes.push(0x0b);
+    else bytes.push(...Buffer.from(next, 'utf8'));
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
 /** 仓库里的 Markdown（已跟踪 + 未被忽略的新文件），路径统一用 /。 */
 export function listMarkdown(root) {
-  const out = execFileSync('git', ['ls-files', '-co', '--exclude-standard', '-z', '--', '*.md'], { cwd: root });
+  const out = gitExec(root, ['ls-files', '-co', '--exclude-standard', '-z', '--', '*.md']);
   return out
-    .toString('utf8')
     .split('\0')
     .filter((f) => f && fs.existsSync(path.join(root, f)))
     .sort();
@@ -135,7 +194,7 @@ function escapeRegex(s) {
 /**
  * 将 managedRoots 配置条目编译为匹配器：
  * - 精确路径（如 "docs"、"docs/ai-workflow"）：顶层地图为 "<root>/README.md"；
- * - 单级通配路径（如 "packages/<star>/docs"）：顶层地图为模块根 "packages/<name>/README.md"（也允许模块内 docs/README.md 作二级索引）。
+ * - 单级通配路径（如 "packages/<star>/docs"）：顶层地图为模块根 "packages/<name>/README.md"。
  */
 export function compileManagedRoots(managedRoots = ['docs']) {
   return managedRoots
@@ -149,7 +208,6 @@ export function compileManagedRoots(managedRoots = ['docs']) {
     });
 }
 
-/** 若 rel 属于某个受管目录（排除精确受管根自身的 README.md 顶层地图），返回 { top }；否则返回 null。 */
 export function matchManaged(rel, compiledRoots) {
   for (const r of compiledRoots) {
     const m = r.regex.exec(rel);
@@ -159,7 +217,6 @@ export function matchManaged(rel, compiledRoots) {
       if (rel === `${matchedRoot}/README.md`) return null;
       return { top: matchedRoot };
     }
-    // 通配如 packages/*/docs：顶层地图取通配模块根（如 packages/web）
     const top = path.posix.dirname(matchedRoot);
     return { top };
   }
@@ -170,7 +227,6 @@ export function isManaged(rel, managedRoots = ['docs']) {
   return matchManaged(rel, compileManagedRoots(managedRoots)) !== null;
 }
 
-/** 判断 rel 是否属于受管范围的顶层地图（如 docs/README.md 或 docs/ai-workflow/README.md）。 */
 function isManagedTopIndex(rel, compiledRoots) {
   for (const r of compiledRoots) {
     if (!r.hasWildcard && rel === `${r.spec}/README.md`) return true;
@@ -183,7 +239,6 @@ function isManagedTopIndex(rel, compiledRoots) {
   return false;
 }
 
-/** 从受管文档所在目录往上列举可收录它的各级 README.md，直到顶层地图。 */
 export function indexCandidates(rel, managedRoots = ['docs']) {
   const hit = matchManaged(rel, compileManagedRoots(managedRoots));
   if (!hit) return [];
@@ -330,12 +385,22 @@ export function secretFingerprint(matchText) {
   return createHash('sha256').update(matchText).digest('hex').slice(0, 12);
 }
 
+/** 统一编译为带 g（去 y）的正则，便于独立枚举单行全部匹配且每行重置 lastIndex。 */
+function toGlobalRegex(source, rawFlags = '') {
+  const cleaned = [...new Set(`${rawFlags.replace(/y/g, '')}g`)].join('');
+  return new RegExp(source, cleaned);
+}
+
 function compileRules(extraPatterns = []) {
-  const rules = [...SECRET_RULES];
+  const rules = SECRET_RULES.map((r) => ({ name: r.name, pattern: toGlobalRegex(r.pattern.source, r.pattern.flags) }));
   extraPatterns.forEach((entry, idx) => {
-    if (typeof entry === 'string') rules.push({ name: `custom-${idx + 1}`, pattern: new RegExp(entry) });
-    else if (entry && entry.pattern) {
-      rules.push({ name: entry.name || `custom-${idx + 1}`, pattern: new RegExp(entry.pattern, entry.flags || '') });
+    if (typeof entry === 'string') {
+      rules.push({ name: `custom-${idx + 1}`, pattern: toGlobalRegex(entry, '') });
+    } else if (entry && entry.pattern) {
+      rules.push({
+        name: entry.name || `custom-${idx + 1}`,
+        pattern: toGlobalRegex(entry.pattern, entry.flags || ''),
+      });
     }
   });
   return rules;
@@ -347,18 +412,23 @@ function isAllowlisted(allowlist, ruleName, relPath, fp) {
   );
 }
 
-/** 解析 unified=0 git diff 输出，返回 Map<relPath, Set<lineNumber>> 表示新增行集合。 */
-function parseAddedLinesFromDiff(diffText) {
+/**
+ * 解析 unified=0 git diff 输出，返回 Map<relPath, Set<lineNumber>> 表示新增行集合。
+ * 正确处理未加引号与 C-style 引号包裹的中文、空格及特殊字符路径。
+ */
+export function parseAddedLinesFromDiff(diffText) {
   const added = new Map();
   let currentFile = null;
   for (const line of diffText.split(/\r?\n/)) {
-    if (line.startsWith('+++ b/')) {
-      currentFile = line.slice(6);
+    if (line.startsWith('+++ ')) {
+      const rawTarget = line.slice(4);
+      if (rawTarget.trim() === '/dev/null') {
+        currentFile = null;
+        continue;
+      }
+      const unquoted = unquoteGitPath(rawTarget);
+      currentFile = unquoted.startsWith('b/') ? unquoted.slice(2) : unquoted;
       if (!added.has(currentFile)) added.set(currentFile, new Set());
-      continue;
-    }
-    if (line.startsWith('+++ /dev/null')) {
-      currentFile = null;
       continue;
     }
     if (currentFile && line.startsWith('@@ ')) {
@@ -373,56 +443,122 @@ function parseAddedLinesFromDiff(diffText) {
   return added;
 }
 
-function gitSafe(root, args) {
-  try {
-    return execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-  } catch {
-    return null;
-  }
+/** 列出当前暂存区中有新增或修改（ACMR）的文件相对路径。 */
+function listStagedFiles(root, hasHead, diffBase = null) {
+  const args = diffBase
+    ? ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR', '--no-renames', diffBase, '--']
+    : hasHead
+      ? ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR', '--no-renames', 'HEAD', '--']
+      : ['ls-files', '--cached', '-z'];
+  return gitExec(root, args).split('\0').filter(Boolean);
 }
 
-/**
- * 计算增量变更行集合（仅用于 secretScanMode: "changed" 或传入 --diff-base 时）：
- * 返回 { untracked: Set<string>, addedLines: Map<string, Set<number>>, treatAllAsNew: boolean }
- */
+/** 计算暂存区与工作区的增量新增行集合；任何 Git 基准或 diff 失败均直接抛出错误。 */
 export function collectChangedLines(root, diffBase = null) {
-  const untrackedOut = gitSafe(root, ['ls-files', '-o', '--exclude-standard', '-z']);
-  const untracked = new Set((untrackedOut ?? '').split('\0').filter(Boolean));
-  const hasHead = gitSafe(root, ['rev-parse', '--verify', 'HEAD']) !== null;
-  if (!hasHead) {
-    return { untracked, addedLines: new Map(), treatAllAsNew: true };
+  const hasHead = gitHasCommit(root, 'HEAD');
+  if (diffBase && !gitHasCommit(root, diffBase)) {
+    throw new Error(`无效的 --diff-base 基准引用：${diffBase}`);
   }
 
-  let diffText = '';
-  if (diffBase) {
-    diffText = gitSafe(root, ['diff', '-U0', '--no-color', diffBase, '--']) ?? '';
-  } else {
-    // 包含工作区和暂存区相对 HEAD 的全部新增行
-    diffText = gitSafe(root, ['diff', '-U0', '--no-color', 'HEAD', '--']) ?? '';
-    if (!diffText && untracked.size === 0 && gitSafe(root, ['rev-parse', '--verify', 'HEAD~1']) !== null) {
-      // 工作区干净时检查最近一次提交的新增行
-      diffText = gitSafe(root, ['diff', '-U0', '--no-color', 'HEAD~1', 'HEAD', '--']) ?? '';
-    }
+  const untracked = new Set(gitExec(root, ['ls-files', '-o', '--exclude-standard', '-z']).split('\0').filter(Boolean));
+
+  if (!hasHead && !diffBase) {
+    return {
+      hasHead: false,
+      untracked,
+      stagedAdded: new Map(),
+      worktreeAdded: new Map(),
+      treatAllStagedAsNew: true,
+      treatAllWorktreeAsNew: true,
+    };
   }
-  return { untracked, addedLines: parseAddedLinesFromDiff(diffText), treatAllAsNew: false };
+
+  const ref = diffBase ?? 'HEAD';
+  const stagedDiff = gitExec(root, ['diff', '--cached', '-U0', '--no-color', '--no-renames', ref, '--']);
+  const stagedAdded = parseAddedLinesFromDiff(stagedDiff);
+
+  let worktreeDiff = gitExec(root, ['diff', '-U0', '--no-color', '--no-renames', ref, '--']);
+  if (!diffBase && !worktreeDiff && !stagedDiff && untracked.size === 0 && gitHasCommit(root, 'HEAD~1')) {
+    worktreeDiff = gitExec(root, ['diff', '-U0', '--no-color', '--no-renames', 'HEAD~1', 'HEAD', '--']);
+  }
+  const worktreeAdded = parseAddedLinesFromDiff(worktreeDiff);
+
+  return {
+    hasHead,
+    untracked,
+    stagedAdded,
+    worktreeAdded,
+    treatAllStagedAsNew: false,
+    treatAllWorktreeAsNew: false,
+  };
+}
+
+function scanBufferLines(rel, buf, rules, allowlist, isNewLineFn, mode, sourceTag, seenKeys, blocking, legacy) {
+  if (buf.length > 2 * 1024 * 1024 || buf.includes(0)) return;
+  const lines = buf.toString('utf8').split('\n');
+  lines.forEach((line, i) => {
+    const lineNo = i + 1;
+    for (const rule of rules) {
+      rule.pattern.lastIndex = 0;
+      let m;
+      while ((m = rule.pattern.exec(line)) !== null) {
+        if (m[0].length === 0) {
+          rule.pattern.lastIndex++;
+          continue;
+        }
+        const fp = secretFingerprint(m[0]);
+        if (isAllowlisted(allowlist, rule.name, rel, fp)) continue;
+        const isBlocking = mode === 'all' || isNewLineFn(lineNo);
+        const dedupeKey = `${rel}|${lineNo}|${rule.name}|${fp}|${isBlocking ? 'B' : 'L'}`;
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+        const tag = sourceTag ? ` (${sourceTag})` : '';
+        const msg = `${rel}:${lineNo}${tag}: 疑似密钥 [${rule.name}]（指纹 ${fp}），改用环境变量`;
+        if (isBlocking) blocking.push(msg);
+        else legacy.push(msg);
+      }
+    }
+  });
 }
 
 /**
- * 扫描仓库里的文本文件：
- * 返回 { blocking: string[], legacy: string[] }
+ * 扫描仓库暂存区与工作区文本文件：
+ * - 先扫描暂存区（git show :<rel>），防止密钥仅在暂存区而工作区已清空时漏检；
+ * - 除 options.stagedOnly 为 true 外，再扫描工作区已跟踪及未跟踪文件；
+ * - 返回 { blocking: string[], legacy: string[] }。
  */
 export function scanSecrets(root, config = DEFAULT_CONFIG, options = {}) {
   const skip = config.secretScanSkip ?? [];
   const allowlist = config.secretAllowlist ?? [];
   const rules = compileRules(config.extraSecretPatterns);
   const mode = options.diffBase ? 'changed' : config.secretScanMode ?? 'all';
+  const hasHead = gitHasCommit(root, 'HEAD');
+  if (options.diffBase && !gitHasCommit(root, options.diffBase)) {
+    throw new Error(`无效的 --diff-base 基准引用：${options.diffBase}`);
+  }
   const changed = mode === 'changed' ? collectChangedLines(root, options.diffBase ?? null) : null;
 
-  const out = execFileSync('git', ['ls-files', '-co', '--exclude-standard', '-z'], { cwd: root });
   const blocking = [];
   const legacy = [];
+  const seenKeys = new Set();
 
-  for (const rel of out.toString('utf8').split('\0')) {
+  // 1. 扫描暂存区中有新增/修改的文件内容（或 --staged 时全部暂存文件）
+  const stagedFiles = listStagedFiles(root, hasHead, options.diffBase ?? null);
+  for (const rel of stagedFiles) {
+    if (!rel || skip.includes(rel)) continue;
+    const buf = gitExec(root, ['show', `:${rel}`], { buffer: true });
+    const isNewStaged = (lineNo) =>
+      changed.treatAllStagedAsNew || (changed.stagedAdded.get(rel)?.has(lineNo) ?? false);
+    scanBufferLines(rel, buf, rules, allowlist, isNewStaged, mode, 'staged', seenKeys, blocking, legacy);
+  }
+
+  if (options.stagedOnly) {
+    return { blocking, legacy };
+  }
+
+  // 2. 扫描工作区已跟踪及未跟踪文件
+  const worktreeFiles = gitExec(root, ['ls-files', '-co', '--exclude-standard', '-z']).split('\0').filter(Boolean);
+  for (const rel of worktreeFiles) {
     if (!rel || skip.includes(rel)) continue;
     const abs = path.join(root, rel);
     let st;
@@ -433,31 +569,13 @@ export function scanSecrets(root, config = DEFAULT_CONFIG, options = {}) {
     }
     if (!st.isFile() || st.size > 2 * 1024 * 1024) continue;
     const buf = fs.readFileSync(abs);
-    if (buf.includes(0)) continue;
-
-    const lines = buf.toString('utf8').split('\n');
-    lines.forEach((line, i) => {
-      const lineNo = i + 1;
-      for (const rule of rules) {
-        const m = rule.pattern.exec(line);
-        if (!m) continue;
-        const fp = secretFingerprint(m[0]);
-        if (isAllowlisted(allowlist, rule.name, rel, fp)) continue;
-        const msg = `${rel}:${lineNo}: 疑似密钥 [${rule.name}]（指纹 ${fp}），改用环境变量`;
-        if (mode === 'all') {
-          blocking.push(msg);
-        } else {
-          const isNew =
-            changed.treatAllAsNew ||
-            changed.untracked.has(rel) ||
-            (changed.addedLines.get(rel)?.has(lineNo) ?? false);
-          if (isNew) blocking.push(msg);
-          else legacy.push(msg);
-        }
-        break;
-      }
-    });
+    const isNewWorktree = (lineNo) =>
+      changed.treatAllWorktreeAsNew ||
+      changed.untracked.has(rel) ||
+      (changed.worktreeAdded.get(rel)?.has(lineNo) ?? false);
+    scanBufferLines(rel, buf, rules, allowlist, isNewWorktree, mode, '', seenKeys, blocking, legacy);
   }
+
   return { blocking, legacy };
 }
 
@@ -489,7 +607,10 @@ export function run(root, options = {}) {
 
   errors.push(...checkDocMap(root, files, config.managedRoots));
 
-  const secrets = scanSecrets(root, config, { diffBase: options.diffBase ?? null });
+  const secrets = scanSecrets(root, config, {
+    diffBase: options.diffBase ?? null,
+    stagedOnly: options.stagedOnly ?? false,
+  });
   errors.push(...secrets.blocking);
   for (const leg of secrets.legacy) warnings.push(`历史存量 ${leg}`);
 
@@ -504,12 +625,13 @@ export function run(root, options = {}) {
 }
 
 function parseArgs(argv) {
-  const args = { root: null, configPath: null, diffBase: null };
+  const args = { root: null, configPath: null, diffBase: null, stagedOnly: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--root' && argv[i + 1]) args.root = argv[++i];
     else if (a === '--config' && argv[i + 1]) args.configPath = argv[++i];
     else if (a === '--diff-base' && argv[i + 1]) args.diffBase = argv[++i];
+    else if (a === '--staged') args.stagedOnly = true;
   }
   return args;
 }
@@ -517,18 +639,24 @@ function parseArgs(argv) {
 export function runCli(argv, startDir = SCRIPT_DIR) {
   const args = parseArgs(argv);
   const root = findRepoRoot(startDir, args.root);
-  const { files, errors, warnings } = run(root, {
-    scriptDir: startDir,
-    configPath: args.configPath,
-    diffBase: args.diffBase,
-  });
-  for (const w of warnings) console.warn(`提醒 ${w}`);
-  for (const e of errors) console.error(`✗ ${e}`);
-  const tail = warnings.length ? `，${warnings.length} 条提醒` : '';
-  console.log(
-    errors.length ? `文档检查：${files} 个文件，${errors.length} 处问题${tail}` : `文档检查通过：${files} 个文件${tail}`,
-  );
-  return errors.length ? 1 : 0;
+  try {
+    const { files, errors, warnings } = run(root, {
+      scriptDir: startDir,
+      configPath: args.configPath,
+      diffBase: args.diffBase,
+      stagedOnly: args.stagedOnly,
+    });
+    for (const w of warnings) console.warn(`提醒 ${w}`);
+    for (const e of errors) console.error(`✗ ${e}`);
+    const tail = warnings.length ? `，${warnings.length} 条提醒` : '';
+    console.log(
+      errors.length ? `文档检查：${files} 个文件，${errors.length} 处问题${tail}` : `文档检查通过：${files} 个文件${tail}`,
+    );
+    return errors.length ? 1 : 0;
+  } catch (err) {
+    console.error(`✗ 文档检查中止：${err.message}`);
+    return 1;
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

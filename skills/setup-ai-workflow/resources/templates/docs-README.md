@@ -11,8 +11,7 @@
 | [AGENTS.md](../AGENTS.md) | 协作规则，agent 每次会话读入 |
 | {{AGENT_ENTRY_DOCS}} | 各客户端本地环境与专属做法 |
 | [{{SKILLS_DIR}}/README.md](../{{SKILLS_DIR}}/README.md) | agent 技能清单与加载方式 |
-| [handbook/pr-comments.md](handbook/pr-comments.md) | PR 审阅、评论与合并命令 |
-| [handbook/stacked-prs.md](handbook/stacked-prs.md) | 叠加 PR：适用时机、开法、合并顺序与常见坑 |
+{{HANDBOOK_MAP_ROWS}}
 
 决策记录（`docs/adr/`，只记同时满足三条的决定：难以撤回、不说明会让人困惑、确实做过取舍）：
 
@@ -20,7 +19,7 @@
 | :--- | :--- |
 | _暂无_ | 新增后在此登记 |
 
-模板（`docs/templates/`）：[审阅](templates/review.md)、[回复](templates/review-reply.md)、[合并](templates/merge.md)、[决策记录](templates/adr.md){{EXTRA_TEMPLATE_LINKS}}。
+模板（`docs/templates/`）：{{TEMPLATE_MAP_LINKS}}。
 
 ## 每件事记在哪里
 
@@ -29,8 +28,7 @@
 | 事 | 唯一来源 |
 | :--- | :--- |
 | 协作、提交、安全规则与文风底线 | `AGENTS.md` |
-| PR 审阅与合并命令 | `docs/handbook/pr-comments.md` |
-| 叠加 PR 流程 | `docs/handbook/stacked-prs.md` |
+{{WORKFLOW_SOURCE_ROWS}}
 | 文档地图、文风全文、头部与命名 | 本文件 |
 | 架构与重大技术取舍 | `docs/adr/` |
 | 领域术语 | [{{GLOSSARY_ENTRY}}](../{{GLOSSARY_ENTRY}}) |

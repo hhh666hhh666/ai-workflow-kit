@@ -55,7 +55,7 @@ gh api -X POST repos/{{REPO}}/issues/comments/<评论 id>/reactions -f content=<
 gh pr merge <号> --squash --delete-branch --match-head-commit <审阅过的完整 40 位 head SHA>
 ```
 
-叠加 PR 的下层分支改用「创建合并提交」并保留分支，步骤见 [stacked-prs.md](stacked-prs.md)。
+{{STACKED_PR_NOTE}}
 
 合并完成后读取合并提交号写入 [合并评论](../templates/merge.md)：
 

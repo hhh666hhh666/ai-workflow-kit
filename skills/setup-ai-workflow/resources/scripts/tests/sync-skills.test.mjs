@@ -134,3 +134,58 @@ test('换行符归一化哈希、大小写重名拦截与重叠路径防护', ()
   assert.ok(!within('/a/b', '/a/bc', path.posix));
   assert.throws(() => planSync(path.join(dir, 'a'), path.join(dir, 'a', 'sub')));
 });
+
+test('异常或越界清单中止同步并保护目标目录外文件不被删除', () => {
+  const dir = makeTmpDir('sync-manifest-');
+  initGitRepo(dir);
+  const src = path.join(dir, 'skills');
+  const dst = path.join(dir, '.claude', 'skills');
+  writeFile(src, 'alpha/SKILL.md', '# alpha\n');
+  writeFile(dir, '.claude/precious.txt', 'keep me safe\n');
+
+  // 场景 1：清单包含 ../precious.txt 越界路径
+  writeFile(dst, MANIFEST, JSON.stringify({ skills: { '../precious.txt': 'deadbeef' } }));
+  assert.throws(() => planSync(src, dst), /非法技能名|越界/);
+  assert.equal(runCli([], path.join(dir, 'scripts')), 1);
+  assert.equal(fs.readFileSync(path.join(dir, '.claude/precious.txt'), 'utf8'), 'keep me safe\n');
+
+  // 场景 2：清单包含多级子路径 a/b
+  writeFile(dst, MANIFEST, JSON.stringify({ skills: { 'a/b': 'deadbeef' } }));
+  assert.throws(() => planSync(src, dst), /非法技能名/);
+
+  // 场景 3：清单 JSON 损坏或结构非法
+  writeFile(dst, MANIFEST, '{ invalid json');
+  assert.throws(() => planSync(src, dst), /JSON 解析失败/);
+  writeFile(dst, MANIFEST, JSON.stringify({ skills: ['not-an-object'] }));
+  assert.throws(() => planSync(src, dst), /格式无效/);
+  assert.equal(fs.readFileSync(path.join(dir, '.claude/precious.txt'), 'utf8'), 'keep me safe\n');
+});
+
+test('原型属性同名技能（constructor）按自有键判定：未登记进 clash、接管后正常托管与删除', () => {
+  const dir = makeTmpDir('sync-proto-');
+  initGitRepo(dir);
+  const src = path.join(dir, 'skills');
+  const dst = path.join(dir, '.claude', 'skills');
+  writeFile(src, 'constructor/SKILL.md', '# repo constructor\n');
+  writeFile(dst, 'constructor/SKILL.md', '# local custom constructor\n');
+
+  // 无清单记录时：必须进 clash 且保留本地内容不覆盖
+  const p1 = planSync(src, dst);
+  assert.deepEqual(p1.clash, ['constructor']);
+  assert.deepEqual(p1.copy, []);
+  applySync(src, dst, p1);
+  assert.equal(fs.readFileSync(path.join(dst, 'constructor/SKILL.md'), 'utf8'), '# local custom constructor\n');
+  assert.equal(runCli(['--check'], path.join(dir, 'scripts')), 1);
+
+  // 显式 --adopt 接管后登记进清单，且 --check 返回 0
+  assert.equal(runCli(['--adopt', 'constructor'], path.join(dir, 'scripts')), 0);
+  assert.equal(fs.readFileSync(path.join(dst, 'constructor/SKILL.md'), 'utf8'), '# repo constructor\n');
+  assert.equal(runCli(['--check'], path.join(dir, 'scripts')), 0);
+
+  // 仓库删除 constructor 后，应能正常识别并从目标目录清理
+  fs.rmSync(path.join(src, 'constructor'), { recursive: true, force: true });
+  const p2 = planSync(src, dst);
+  assert.deepEqual(p2.remove, ['constructor']);
+  applySync(src, dst, p2);
+  assert.ok(!fs.existsSync(path.join(dst, 'constructor')));
+});

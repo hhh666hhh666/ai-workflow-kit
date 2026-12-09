@@ -203,3 +203,79 @@ test('密钥正则与脚本自身零自触发检查', () => {
     assert.ok(!hit(line), `check-docs.mjs 自身触发了密钥正则：${line}`);
   }
 });
+
+test('暂存区与工作区不同时：密钥仅存在暂存区且工作区已清空，all / changed / --staged 均阻断', () => {
+  const root = makeRepo('check-staged-');
+  writeFile(root, 'src/app.env', 'TOKEN=${APP_TOKEN}\n');
+  execFileSync('git', ['add', '.'], { cwd: root });
+  execFileSync('git', ['commit', '-qm', 'clean baseline'], { cwd: root });
+
+  const stagedSecret = ['ghp', 'Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2'].join('_');
+  writeFile(root, 'src/app.env', `TOKEN=${stagedSecret}\n`);
+  execFileSync('git', ['add', 'src/app.env'], { cwd: root });
+  // 随后把工作区改回干净，但暂存区仍保留密钥
+  writeFile(root, 'src/app.env', 'TOKEN=${APP_TOKEN}\n');
+
+  const resAll = run(root, { config: { ...DEFAULT_CONFIG, managedRoots: [], secretScanMode: 'all' } });
+  assert.equal(resAll.errors.length, 1);
+  assert.ok(resAll.errors[0].includes('src/app.env:1 (staged):'));
+
+  const resChanged = run(root, { config: { ...DEFAULT_CONFIG, managedRoots: [], secretScanMode: 'changed' } });
+  assert.equal(resChanged.errors.length, 1);
+  assert.ok(resChanged.errors[0].includes('src/app.env:1 (staged):'));
+
+  writeFile(
+    root,
+    'scripts/check-docs.config.json',
+    JSON.stringify({ ...DEFAULT_CONFIG, managedRoots: [], secretScanMode: 'changed' }),
+  );
+  assert.equal(runCli(['--staged'], path.join(root, 'scripts')), 1);
+});
+
+test('中文路径与空格路径在默认 core.quotepath=true 下增量识别准确；无效 --diff-base 明确报错返回非零', () => {
+  const root = makeRepo('check-paths-');
+  execFileSync('git', ['config', 'core.quotepath', 'true'], { cwd: root });
+  writeFile(root, '中文目录/配置.yml', 'safe: true\n');
+  writeFile(root, 'my app/secret config.yml', 'safe: true\n');
+  execFileSync('git', ['add', '.'], { cwd: root });
+  execFileSync('git', ['commit', '-qm', 'init paths'], { cwd: root });
+
+  const s1 = ['ghp', 'A1A1A1A1B2B2B2B2C3C3C3C3D4D4D4D4E5E5'].join('_');
+  const s2 = ['AKIA', 'ABCDEF1234567890'].join('');
+  writeFile(root, '中文目录/配置.yml', `safe: true\ntoken: ${s1}\n`);
+  writeFile(root, 'my app/secret config.yml', `safe: true\naws: ${s2}\n`);
+
+  const cfg = { ...DEFAULT_CONFIG, managedRoots: [], secretScanMode: 'changed' };
+  const res = run(root, { config: cfg });
+  assert.equal(res.errors.length, 2, `应拦截中文和空格路径两处新增命中，实际：\n${res.errors.join('\n')}`);
+  assert.equal(res.legacySecrets.length, 0);
+  assert.ok(res.errors.some((e) => e.includes('中文目录/配置.yml:2')));
+  assert.ok(res.errors.some((e) => e.includes('my app/secret config.yml:2')));
+
+  // 无效 --diff-base 必须抛出错误并在 CLI 返回非零
+  writeFile(root, 'scripts/check-docs.config.json', JSON.stringify(cfg));
+  assert.equal(runCli(['--diff-base', 'HEAD'], path.join(root, 'scripts')), 1);
+  assert.throws(() => run(root, { config: cfg, diffBase: 'nonexistent-ref-xyz' }), /无效的 --diff-base/);
+  assert.equal(runCli(['--diff-base', 'nonexistent-ref-xyz'], path.join(root, 'scripts')), 1);
+});
+
+test('单行多匹配逐个豁免校验；自定义带 g 标志正则跨行不漏检', () => {
+  const root = makeRepo('check-multi-match-');
+  const s1 = ['ghp', '1111aaaa2222bbbb3333cccc4444dddd5555'].join('_');
+  const s2 = ['ghp', '9999zzzz8888yyyy7777xxxx6666wwww5555'].join('_');
+  writeFile(root, 'src/same-line.txt', `a=${s1} b=${s2}\n`);
+  writeFile(root, 'src/two-lines.txt', 'k1=CUSTOM_SECRET_001\nk2=CUSTOM_SECRET_002\n');
+
+  const cfg = {
+    ...DEFAULT_CONFIG,
+    managedRoots: [],
+    secretAllowlist: [{ rule: 'github-token', path: 'src/same-line.txt', fingerprint: secretFingerprint(s1) }],
+    extraSecretPatterns: [{ name: 'custom-g', pattern: 'CUSTOM_SECRET_\\d{3}', flags: 'g' }],
+  };
+  const { errors } = run(root, { config: cfg });
+  // same-line.txt 的 s1 放行、s2 必须命中；two-lines.txt 的两行必须全部命中
+  assert.equal(errors.length, 3, `预期 3 处命中，实际：\n${errors.join('\n')}`);
+  assert.ok(errors.some((e) => e.includes('src/same-line.txt:1:') && e.includes(secretFingerprint(s2))));
+  assert.ok(errors.some((e) => e.includes('src/two-lines.txt:1:') && e.includes('[custom-g]')));
+  assert.ok(errors.some((e) => e.includes('src/two-lines.txt:2:') && e.includes('[custom-g]')));
+});

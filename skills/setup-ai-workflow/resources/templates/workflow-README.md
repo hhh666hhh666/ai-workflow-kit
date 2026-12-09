@@ -4,9 +4,8 @@
 
 ## 目录地图
 
-- [PR 评论与合并手册](handbook/pr-comments.md)
-- [叠加 PR 手册](handbook/stacked-prs.md)
-- 模板：[审阅](templates/review.md)、[回复](templates/review-reply.md)、[合并](templates/merge.md)、[决策记录](templates/adr.md){{EXTRA_TEMPLATE_LINKS}}
+{{WORKFLOW_HANDBOOK_LINKS}}
+- 模板：{{WORKFLOW_TEMPLATE_LINKS}}
 
 ## 原有文档入口
 

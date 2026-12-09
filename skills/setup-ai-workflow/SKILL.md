@@ -61,7 +61,11 @@ description: 为新项目初始化 AI 协作工作流与文档校验、为已有
    - 已有 `.gitignore` 时，仅增量追加缺失条目，不覆盖原有忽略规则。
 3. **占位符全量替换**：将模板中的 `{{...}}` 占位符替换为真实值；文档示例使用环境变量占位符（如 `${DB_PASSWORD}`），绝不写入逼真密钥样例。
 4. **校验脚本与默认配置**：启用 `check-docs.mjs` 时，`secretScanSkip` 默认保持 `[]`（不默认整文件跳过校验脚本、配置和测试文件）；老项目默认 `secretScanMode: "changed"`，新项目默认 `"all"`。
-5. **写入逐文件基线清单**：启用 `.agents/` 时写入 `.agents/ai-workflow-kit.json`，否则写入根目录 `.ai-workflow-kit.json`。对每个受管文件（脚本、手册、模板）计算**在目标项目中渲染后的干净内容（统一 LF）的 SHA-256**，记录到 `managedFiles["<相对路径>"].baseSha256`；若安装了上游基础技能，记录各技能目录基线哈希到 `managedSkills`。
+5. **写入逐文件基线清单与渲染输入**：从本技能目录同级的 [kit.json](kit.json) 读取当前 `kitVersion` 与 `schemaVersion`（支持仅复制 `skills/setup-ai-workflow/` 独立挂载时也能确定版本）。启用 `.agents/` 时写入 `.agents/ai-workflow-kit.json`，否则写入根目录 `.ai-workflow-kit.json`，记录：
+   - 元数据：`schemaVersion`、`kitVersion`、`installedAt`、`mode`、`agents`、`reviewMode`、`workflowDir`、`scriptsDir`、`skillsDir`、`repo`、`defaultBranch`；
+   - `renderInputs`：保存重新渲染托管手册与模板所需的全部安装选择（`enableStackedPrs`、`extraTemplates`、`reviewCheckCommands`、`existingDocsLinks`、`agentEntryDocs`、`glossaryEntry`、`projectExtraSources`），供后续升级无损复用；
+   - `managedFiles`：对每个托管文件（脚本、手册、模板）记录在目标项目中渲染后的干净内容（统一 LF）SHA-256 到 `managedFiles["<相对路径>"].baseSha256`；
+   - `managedSkills`：若安装了上游基础技能，记录各技能目录基线哈希。
 
 **完成标准**：所有选定文件已落盘，所有同名本地文件、历史文档与既有配置均未被静默覆盖，元数据清单已写入且 JSON 可解析。
 

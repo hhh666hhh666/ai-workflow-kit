@@ -2,14 +2,15 @@
 
 适用场景：目标仓库已存在安装元数据清单（`.agents/ai-workflow-kit.json` 或根目录 `.ai-workflow-kit.json`），需要将脚本、托管手册、模板或上游基础技能更新到新版本，同时严守项目专属内容不被覆盖。
 
-## 1. 读取清单与核对现状
+## 1. 读取版本源、清单与核对现状
 
-读取安装元数据清单，获取：
-- `kitVersion`、`mode`（`existing` / `greenfield`）、`agents`、`reviewMode`；
-- `workflowDir`、`scriptsDir`、`skillsDir`、`repo`、`defaultBranch`；
-- `managedFiles`（逐文件 `{ baseSha256 }` 映射）与 `managedSkills`（逐技能目录哈希映射）。
-
-对比本次 `ai-workflow-kit` 的版本与新增能力；若有新引入的可选配置项（如新增规则或模板），仅就新增项向开发者确认。
+1. 从本技能目录同级的 [kit.json](../kit.json) 读取当前发行版本 `kitVersion` 与 `schemaVersion`（无需依赖仓库根目录 `package.json`，独立复制本技能目录挂载时同样可用）。
+2. 读取目标仓库的安装元数据清单（`.agents/ai-workflow-kit.json` 或根目录 `.ai-workflow-kit.json`），获取：
+   - `kitVersion`、`mode`（`existing` / `greenfield`）、`agents`、`reviewMode`；
+   - `workflowDir`、`scriptsDir`、`skillsDir`、`repo`、`defaultBranch`；
+   - `renderInputs`（`enableStackedPrs`、`extraTemplates`、`reviewCheckCommands`、`existingDocsLinks`、`agentEntryDocs`、`glossaryEntry`、`projectExtraSources`）；
+   - `managedFiles`（逐文件 `{ baseSha256 }` 映射）与 `managedSkills`（逐技能目录哈希映射）。
+3. 若清单缺少新版渲染所需的新字段（或旧清单未记录 `renderInputs`），先向开发者补齐并回写到 `renderInputs`；若有新引入的可选能力，仅就新增项向开发者确认。
 
 ## 2. 逐文件基线比对规则
 
@@ -17,7 +18,7 @@
 
 对 `managedFiles` 中的每个受管文件路径 `rel`：
 
-1. 使用清单中记录的 `repo`、`defaultBranch`、`reviewMode`、`scriptsDir`、`workflowDir` 等参数，将新版本模板渲染为干净文本，算出新版基线哈希 `newBaseSha256`。
+1. 使用清单中记录的 `repo`、`defaultBranch`、`reviewMode`、`scriptsDir`、`workflowDir`、`skillsDir` 与 `renderInputs`（按 `references/agent-adapters.md` 的同一组开关裁剪），将新版本模板渲染为干净文本，算出新版基线哈希 `newBaseSha256`。
 2. 判定目标仓库当前文件状态：
    - **可安全自动更新**：目标文件存在、清单中存在 `baseSha256`，且目标文件当前内容（统一 LF）的 SHA-256 **等于** `baseSha256`。直接写入新版渲染内容，并把 `managedFiles[rel].baseSha256` 更新为 `newBaseSha256`。
    - **冲突 / 本地已改动 / 已删除 / 缺少基线**：以下任一情况**严禁自动覆盖**：

@@ -1,4 +1,4 @@
-// ai-workflow-kit 全量自检：防泄露通用正则扫描、上游 LICENSE 与配套文件完整性、相对链接校验、三场景端到端仿真。
+// ai-workflow-kit 全量自检：防泄露通用正则扫描、上游 LICENSE 固定摘要与配套文件、独立版本一致、多场景与组件裁剪仿真。
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -7,7 +7,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_CONFIG, SECRET_PATTERNS, links as extractLinks, run as runCheckDocs, runCli as runCheckDocsCli } from '../../skills/setup-ai-workflow/resources/scripts/check-docs.mjs';
+import {
+  DEFAULT_CONFIG,
+  SECRET_PATTERNS,
+  links as extractLinks,
+  run as runCheckDocs,
+  runCli as runCheckDocsCli,
+} from '../../skills/setup-ai-workflow/resources/scripts/check-docs.mjs';
 import { runCli as runSyncCli } from '../../skills/setup-ai-workflow/resources/scripts/sync-skills.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -16,6 +22,9 @@ const RESOURCES_ROOT = path.join(SKILL_ROOT, 'resources');
 const BASE_SKILLS_ROOT = path.join(RESOURCES_ROOT, 'base-skills');
 const TEMPLATES_ROOT = path.join(RESOURCES_ROOT, 'templates');
 const SCRIPTS_ROOT = path.join(RESOURCES_ROOT, 'scripts');
+
+// mattpocock/skills@6f7f783 根 LICENSE（统一 LF）的固定 SHA-256 摘要
+const UPSTREAM_LICENSE_SHA256 = '0e7ac423bf2c6e223b7c5b156f8cf72da49d748e56a1641402c31f22ad07dbb5';
 
 function sha256Lf(text) {
   return createHash('sha256').update(text.replace(/\r\n/g, '\n')).digest('hex');
@@ -38,6 +47,7 @@ function renderTemplate(templateRel, vars) {
   for (const [k, v] of Object.entries(vars)) {
     text = text.split(`{{${k}}}`).join(v);
   }
+  assert.ok(!/\{\{[A-Z0-9_]+\}\}/.test(text), `模板 ${templateRel} 残留未替换占位符`);
   return text;
 }
 
@@ -48,13 +58,51 @@ function copyBaseSkills(targetSkillsDir) {
   }
 }
 
+/** 按同一组组件开关生成裁剪变量，确保手册、地图与入口引用完全一致。 */
+function buildSwitchVars({ reviewMode, enableStackedPrs, workflowDir = 'docs' }) {
+  const hasReview = reviewMode !== 'none';
+  const stackedNote = enableStackedPrs
+    ? '叠加 PR 的下层分支改用「创建合并提交」并保留分支，步骤见 [stacked-prs.md](stacked-prs.md)。'
+    : '';
+  const stackedRule = enableStackedPrs
+    ? `新工作依赖未合并分支时开叠加 PR，步骤见 [stacked-prs.md](${workflowDir}/handbook/stacked-prs.md)。`
+    : '';
+
+  const handbookRows = [];
+  const sourceRows = [];
+  const workflowHandbookLinks = [];
+  if (hasReview) {
+    handbookRows.push('| [handbook/pr-comments.md](handbook/pr-comments.md) | PR 审阅、评论与合并命令 |');
+    sourceRows.push(`| PR 审阅与合并命令 | \`${workflowDir}/handbook/pr-comments.md\` |`);
+    workflowHandbookLinks.push('- [PR 评论与合并手册](handbook/pr-comments.md)');
+  }
+  if (enableStackedPrs) {
+    handbookRows.push('| [handbook/stacked-prs.md](handbook/stacked-prs.md) | 叠加 PR：适用时机、开法、合并顺序与常见坑 |');
+    sourceRows.push(`| 叠加 PR 流程 | \`${workflowDir}/handbook/stacked-prs.md\` |`);
+    workflowHandbookLinks.push('- [叠加 PR 手册](handbook/stacked-prs.md)');
+  }
+
+  const templateLinks = hasReview
+    ? '[审阅](templates/review.md)、[回复](templates/review-reply.md)、[合并](templates/merge.md)、[决策记录](templates/adr.md)'
+    : '[决策记录](templates/adr.md)';
+
+  return {
+    STACKED_PR_NOTE: stackedNote,
+    STACKED_PR_RULE: stackedRule,
+    HANDBOOK_MAP_ROWS: handbookRows.join('\n'),
+    WORKFLOW_SOURCE_ROWS: sourceRows.join('\n'),
+    TEMPLATE_MAP_LINKS: templateLinks,
+    WORKFLOW_HANDBOOK_LINKS: workflowHandbookLinks.join('\n'),
+    WORKFLOW_TEMPLATE_LINKS: templateLinks,
+  };
+}
+
 test('通用防泄露扫描：全仓文本不含本机绝对路径与硬编码密钥片段', () => {
   const files = execFileSync('git', ['ls-files', '-co', '--exclude-standard', '-z'], { cwd: ROOT })
     .toString('utf8')
     .split('\0')
     .filter(Boolean);
 
-  // 用通用结构正则拦截真实本机用户路径与盘符路径（放行文档里的占位符写法如 <user> / example）
   const absPathPatterns = [
     new RegExp('[A-Za-z]:\\\\Users\\\\(?!<user>|example)[A-Za-z0-9._-]+', 'i'),
     new RegExp('[A-Za-z]:\\\\(?:storage|develop|projects|work)\\\\', 'i'),
@@ -86,7 +134,13 @@ test('通用防泄露扫描：全仓文本不含本机绝对路径与硬编码�
   assert.deepEqual(hits, [], `检测到潜在隐私或密钥泄露：\n${hits.join('\n')}`);
 });
 
-test('上游 4 个基础技能的 LICENSE 内容一致且配套文件与技能内部链接全部有效', () => {
+test('独立技能版本文件 kit.json 与根 package.json 版本一致，上游 LICENSE 匹配固定摘要且内部链接有效', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const kitMeta = JSON.parse(fs.readFileSync(path.join(SKILL_ROOT, 'kit.json'), 'utf8'));
+  assert.equal(kitMeta.name, 'setup-ai-workflow');
+  assert.equal(kitMeta.kitVersion, pkg.version, 'skills/setup-ai-workflow/kit.json 版本必须与根 package.json 一致');
+  assert.equal(kitMeta.schemaVersion, 1);
+
   const expectedSkills = {
     'domain-modeling': ['SKILL.md', 'LICENSE', 'ADR-FORMAT.md', 'GLOSSARY-FORMAT.md'],
     'grill-with-docs': ['SKILL.md', 'LICENSE'],
@@ -94,18 +148,14 @@ test('上游 4 个基础技能的 LICENSE 内容一致且配套文件与技能�
     'writing-for-agents': ['SKILL.md', 'LICENSE', 'SKILL-MECHANICS.md'],
   };
 
-  const licenseHashes = new Set();
   for (const [name, requiredFiles] of Object.entries(expectedSkills)) {
     const dir = path.join(BASE_SKILLS_ROOT, name);
     for (const f of requiredFiles) {
       assert.ok(fs.existsSync(path.join(dir, f)), `缺少上游技能配套文件：${name}/${f}`);
     }
     const licText = fs.readFileSync(path.join(dir, 'LICENSE'), 'utf8');
-    assert.ok(licText.includes('MIT License'), `${name}/LICENSE 缺少 MIT License 声明`);
-    assert.ok(licText.includes('Matt Pocock'), `${name}/LICENSE 缺少上游版权人`);
-    licenseHashes.add(sha256Lf(licText));
+    assert.equal(sha256Lf(licText), UPSTREAM_LICENSE_SHA256, `${name}/LICENSE 摘要与固定上游提交 6f7f783 不一致`);
 
-    // 解析每个上游 SKILL.md 的相对链接，确保引用的配套文件存在
     const skillText = fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8');
     for (const { target } of extractLinks(skillText)) {
       if (/^[a-z]+:/i.test(target) || target.startsWith('#')) continue;
@@ -113,9 +163,7 @@ test('上游 4 个基础技能的 LICENSE 内容一致且配套文件与技能�
       assert.ok(fs.existsSync(path.resolve(dir, targetPath)), `${name}/SKILL.md 链接目标不存在：${target}`);
     }
   }
-  assert.equal(licenseHashes.size, 1, '4 份上游 LICENSE 正文应完全一致');
 
-  // 检查 setup-ai-workflow 主 SKILL.md 与 4 份 references/*.md 的所有相对链接
   const refFiles = ['SKILL.md', ...fs.readdirSync(path.join(SKILL_ROOT, 'references')).map((f) => path.posix.join('references', f))];
   assert.equal(refFiles.length, 5);
   for (const rel of refFiles) {
@@ -133,7 +181,6 @@ test('场景 A（老项目 SpringBoot + Vue 隔离模式）：同名冲突态、
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-scene-a-'));
   initGitRepo(repo, 'main');
 
-  // 1. 构造老项目基线：SpringBoot + Vue、无头带断链的历史文档、超 8KB AGENTS.md、已有 .agents/skills.json、存量疑似密钥
   writeFile(repo, 'backend/pom.xml', '<project><artifactId>demo-api</artifactId></project>\n');
   writeFile(repo, 'frontend/package.json', '{"name":"demo-web","scripts":{"build":"vite build"}}\n');
   writeFile(repo, 'docs/legacy-api.md', '# 历史接口文档\n\n见失效文档 [旧页](deleted.md)\n');
@@ -145,11 +192,9 @@ test('场景 A（老项目 SpringBoot + Vue 隔离模式）：同名冲突态、
   execFileSync('git', ['add', '.'], { cwd: repo });
   execFileSync('git', ['commit', '-qm', 'legacy baseline'], { cwd: repo });
 
-  // 2. 模拟老项目隔离接入：增量合并 .agents/skills.json、落地 scripts/ai/、docs/ai-workflow/、skills/
   const existingSkillsJson = JSON.parse(fs.readFileSync(path.join(repo, '.agents/skills.json'), 'utf8'));
   existingSkillsJson.entries.push({ path: 'skills' });
   writeFile(repo, '.agents/skills.json', `${JSON.stringify(existingSkillsJson, null, 2)}\n`);
-
   const mergedSkillsJson = JSON.parse(fs.readFileSync(path.join(repo, '.agents/skills.json'), 'utf8'));
   assert.equal(mergedSkillsJson.customFlag, true);
   assert.deepEqual(mergedSkillsJson.entries, [{ path: 'custom-skills' }, { path: 'skills' }]);
@@ -181,9 +226,9 @@ test('场景 A（老项目 SpringBoot + Vue 隔离模式）：同名冲突态、
     REVIEW_MODE: 'shared-account',
     SCRIPTS_DIR: 'scripts/ai',
     SKILLS_DIR: 'skills',
-    EXTRA_TEMPLATE_LINKS: '',
     EXISTING_DOCS_LINKS: '- [历史接口文档](../legacy-api.md)',
     REVIEW_CHECK_COMMANDS: '- `mvn test`\n- `npm --prefix frontend run build`',
+    ...buildSwitchVars({ reviewMode: 'shared-account', enableStackedPrs: true, workflowDir: 'docs/ai-workflow' }),
   };
   const renderedFiles = {
     'docs/ai-workflow/README.md': renderTemplate('workflow-README.md', vars),
@@ -194,19 +239,16 @@ test('场景 A（老项目 SpringBoot + Vue 隔离模式）：同名冲突态、
     'docs/ai-workflow/templates/merge.md': renderTemplate('doc-templates/merge.md', vars),
     'docs/ai-workflow/templates/adr.md': renderTemplate('doc-templates/adr.md', vars),
   };
-  for (const [rel, content] of Object.entries(renderedFiles)) {
-    assert.ok(!/\{\{[A-Z0-9_]+\}\}/.test(content), `${rel} 残留未替换占位符`);
-    writeFile(repo, rel, content);
-  }
+  for (const [rel, content] of Object.entries(renderedFiles)) writeFile(repo, rel, content);
 
-  // 3. 子场景 A1（同名技能冲突态）：预置同名本地技能 grilling，首次同步保留本地内容且 --check 返回非零
+  // 子场景 A1：同名技能冲突态
   writeFile(repo, '.claude/skills/grilling/SKILL.md', '# local custom grilling\n');
   const aiScriptDir = path.join(repo, 'scripts', 'ai');
   assert.equal(runSyncCli([], aiScriptDir), 0);
   assert.equal(fs.readFileSync(path.join(repo, '.claude/skills/grilling/SKILL.md'), 'utf8'), '# local custom grilling\n');
   assert.equal(runSyncCli(['--check'], aiScriptDir), 1);
 
-  // 4. 子场景 A2（解决冲突态）：显式 --adopt 接管后，sync-skills --check 与 check-docs 均返回 0
+  // 子场景 A2：解决冲突态 & 完整验收
   assert.equal(runSyncCli(['--adopt', 'grilling'], aiScriptDir), 0);
   assert.equal(runSyncCli(['--check'], aiScriptDir), 0);
   const gitStatus = execFileSync('git', ['status', '--short'], { cwd: repo, encoding: 'utf8' });
@@ -214,24 +256,30 @@ test('场景 A（老项目 SpringBoot + Vue 隔离模式）：同名冲突态、
 
   const docRes = runCheckDocs(repo, { scriptDir: aiScriptDir });
   assert.deepEqual(docRes.errors, []);
-  assert.ok(docRes.warnings.some((w) => w.startsWith('AGENTS.md:')), '超 8KB 的老 AGENTS.md 应提醒不阻断');
-  assert.equal(docRes.legacySecrets.length, 1, '历史存量密钥应单列报告');
+  assert.ok(docRes.warnings.some((w) => w.startsWith('AGENTS.md:')));
+  assert.equal(docRes.legacySecrets.length, 1);
   assert.equal(runCheckDocsCli([], aiScriptDir), 0);
 
-  // 新增疑似密钥立即阻断
   const leaked = ['ghp', 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'].join('_');
   writeFile(repo, 'backend/new-secret.yml', `token: ${leaked}\n`);
   assert.equal(runCheckDocsCli([], aiScriptDir), 1);
   fs.unlinkSync(path.join(repo, 'backend/new-secret.yml'));
   assert.equal(runCheckDocsCli([], aiScriptDir), 0);
 
-  // 5. 子场景 A3（增量升级基线）：无修改文件自动更新，本地修改文件识别冲突且人工合并后沿用新版干净基线
+  // 子场景 A3：增量升级基线与 renderInputs 复用
+  const kitMeta = JSON.parse(fs.readFileSync(path.join(SKILL_ROOT, 'kit.json'), 'utf8'));
   const prRel = 'docs/ai-workflow/handbook/pr-comments.md';
   const stackRel = 'docs/ai-workflow/handbook/stacked-prs.md';
   const meta = {
-    schemaVersion: 1,
-    kitVersion: '0.1.0',
+    schemaVersion: kitMeta.schemaVersion,
+    kitVersion: kitMeta.kitVersion,
     mode: 'existing',
+    renderInputs: {
+      enableStackedPrs: true,
+      extraTemplates: [],
+      reviewCheckCommands: ['- `mvn test`', '- `npm --prefix frontend run build`'],
+      existingDocsLinks: ['- [历史接口文档](../legacy-api.md)'],
+    },
     managedFiles: {
       [prRel]: { baseSha256: sha256Lf(renderedFiles[prRel]) },
       [stackRel]: { baseSha256: sha256Lf(renderedFiles[stackRel]) },
@@ -239,23 +287,17 @@ test('场景 A（老项目 SpringBoot + Vue 隔离模式）：同名冲突态、
   };
   writeFile(repo, '.agents/ai-workflow-kit.json', `${JSON.stringify(meta, null, 2)}\n`);
 
-  // 开发者本地定制了 stacked-prs.md，未动 pr-comments.md
   writeFile(repo, stackRel, `${renderedFiles[stackRel]}\n## 本地补充约定\n`);
-
   const newPrClean = `${renderedFiles[prRel]}\n<!-- v0.2.0 -->\n`;
   const newStackClean = `${renderedFiles[stackRel]}\n<!-- v0.2.0 -->\n`;
 
-  // 校验 pr-comments.md 命中基线 → 可自动替换
   assert.equal(sha256Lf(fs.readFileSync(path.join(repo, prRel), 'utf8')), meta.managedFiles[prRel].baseSha256);
   writeFile(repo, prRel, newPrClean);
   meta.managedFiles[prRel].baseSha256 = sha256Lf(newPrClean);
 
-  // 校验 stacked-prs.md 与基线不匹配 → 冲突不自动覆盖；人工合并后仍以 newStackClean 作新基线
   assert.notEqual(sha256Lf(fs.readFileSync(path.join(repo, stackRel), 'utf8')), meta.managedFiles[stackRel].baseSha256);
   writeFile(repo, stackRel, `${newStackClean}\n## 本地补充约定\n`);
   meta.managedFiles[stackRel].baseSha256 = sha256Lf(newStackClean);
-
-  // 模拟下一次升级（v0.3.0）：因基线记的是干净新版，含本地定制的文件依然会被识别为已修改
   assert.notEqual(sha256Lf(fs.readFileSync(path.join(repo, stackRel), 'utf8')), meta.managedFiles[stackRel].baseSha256);
 });
 
@@ -273,10 +315,10 @@ test('场景 B（新项目全量模式）：检出缺头、断链、未入地图
     SCRIPTS_DIR: 'scripts',
     SKILLS_DIR: 'skills',
     AGENT_ENTRY_DOCS: '[CLAUDE.md](../CLAUDE.md)、[GEMINI.md](../GEMINI.md)',
-    EXTRA_TEMPLATE_LINKS: '',
     GLOSSARY_ENTRY: 'GLOSSARY.md',
     PROJECT_EXTRA_SOURCES: '架构与接口规范',
     REVIEW_CHECK_COMMANDS: '- `npm test`\n- `node scripts/check-docs.mjs`',
+    ...buildSwitchVars({ reviewMode: 'multi-account', enableStackedPrs: true, workflowDir: 'docs' }),
   };
   writeFile(repo, 'AGENTS.md', '# 新项目协作规则\n');
   writeFile(repo, 'CLAUDE.md', '@AGENTS.md\n');
@@ -291,7 +333,6 @@ test('场景 B（新项目全量模式）：检出缺头、断链、未入地图
   writeFile(repo, 'docs/templates/merge.md', renderTemplate('doc-templates/merge.md', vars));
   writeFile(repo, 'docs/templates/adr.md', renderTemplate('doc-templates/adr.md', vars));
 
-  // 故意加一个缺 YAML 头、未入地图、带断链的文件
   writeFile(repo, 'docs/bad.md', '# 未登记文档\n\n见 [缺失](nope.md)\n');
   const scriptDir = path.join(repo, 'scripts');
   const badRes = runCheckDocs(repo, { scriptDir });
@@ -300,7 +341,6 @@ test('场景 B（新项目全量模式）：检出缺头、断链、未入地图
   assert.ok(badRes.errors.some((e) => e.includes('链接目标不存在：nope.md')));
   assert.equal(runCheckDocsCli([], scriptDir), 1);
 
-  // 移除坏文档后应 0 报错通过
   fs.unlinkSync(path.join(repo, 'docs/bad.md'));
   assert.equal(runCheckDocsCli([], scriptDir), 0);
 });
@@ -327,28 +367,84 @@ test('场景 C（仅选 Codex 单端模式且 reviewMode: none）：不安装 Cl
     SKILLS_DIR: 'skills',
     LOCAL_IGNORED_CONFIGS: '.env.local',
     CODEX_EXTRA_NOTES: '',
+    ...buildSwitchVars({ reviewMode: 'none', enableStackedPrs: false, workflowDir: 'docs' }),
   };
-  const agentsText = renderTemplate('AGENTS.md', vars);
-  const codexText = renderTemplate('CODEX.md', vars);
-  assert.ok(!/\{\{[A-Z0-9_]+\}\}/.test(agentsText));
-  assert.ok(!/\{\{[A-Z0-9_]+\}\}/.test(codexText));
-
-  writeFile(repo, 'AGENTS.md', agentsText);
-  writeFile(repo, 'CODEX.md', codexText);
+  writeFile(repo, 'AGENTS.md', renderTemplate('AGENTS.md', vars));
+  writeFile(repo, 'CODEX.md', renderTemplate('CODEX.md', vars));
   writeFile(
     repo,
     '.ai-workflow-kit.json',
     JSON.stringify({ schemaVersion: 1, kitVersion: '0.1.0', mode: 'greenfield', agents: ['codex'], reviewMode: 'none' }, null, 2) + '\n',
   );
 
-  // 验证未安装未启用组件
   assert.ok(!fs.existsSync(path.join(repo, 'scripts', 'sync-skills.mjs')));
   assert.ok(!fs.existsSync(path.join(repo, '.claude')));
   assert.ok(!fs.existsSync(path.join(repo, '.agents', 'skills.json')));
-
-  // 验证 Codex 入口及组合技能依赖均存在
   assert.ok(fs.existsSync(path.join(repo, 'CODEX.md')));
   assert.ok(fs.existsSync(path.join(repo, 'skills/grill-with-docs/SKILL.md')));
   assert.ok(fs.existsSync(path.join(repo, 'skills/grilling/SKILL.md')));
   assert.ok(fs.existsSync(path.join(repo, 'skills/domain-modeling/SKILL.md')));
+});
+
+test('可选组件裁剪组合：保留审阅关闭叠加 PR、关闭审阅启用 check-docs 均零断链通过', () => {
+  // 组合 1：保留审阅、关闭叠加 PR
+  const repo1 = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-combo-no-stack-'));
+  initGitRepo(repo1, 'main');
+  fs.cpSync(path.join(SCRIPTS_ROOT, 'check-docs.mjs'), path.join(repo1, 'scripts/check-docs.mjs'));
+  fs.cpSync(path.join(SCRIPTS_ROOT, 'check-docs.config.json'), path.join(repo1, 'scripts/check-docs.config.json'));
+
+  const vars1 = {
+    DATE: '2026-12-09',
+    REPO: 'example/no-stacked-pr',
+    DEFAULT_BRANCH: 'main',
+    REVIEW_MODE: 'shared-account',
+    SCRIPTS_DIR: 'scripts',
+    SKILLS_DIR: 'skills',
+    AGENT_ENTRY_DOCS: '[CLAUDE.md](../CLAUDE.md)',
+    GLOSSARY_ENTRY: 'GLOSSARY.md',
+    PROJECT_EXTRA_SOURCES: '架构规范',
+    REVIEW_CHECK_COMMANDS: '- `npm test`',
+    ...buildSwitchVars({ reviewMode: 'shared-account', enableStackedPrs: false, workflowDir: 'docs' }),
+  };
+  writeFile(repo1, 'AGENTS.md', '# 规则\n');
+  writeFile(repo1, 'CLAUDE.md', '@AGENTS.md\n');
+  writeFile(repo1, 'GLOSSARY.md', renderTemplate('GLOSSARY.md', vars1));
+  writeFile(repo1, 'skills/README.md', renderTemplate('../base-skills/README.md', vars1));
+  writeFile(repo1, 'docs/README.md', renderTemplate('docs-README.md', vars1));
+  writeFile(repo1, 'docs/handbook/pr-comments.md', renderTemplate('handbook/pr-comments.md', vars1));
+  writeFile(repo1, 'docs/templates/review.md', renderTemplate('doc-templates/review.md', vars1));
+  writeFile(repo1, 'docs/templates/review-reply.md', renderTemplate('doc-templates/review-reply.md', vars1));
+  writeFile(repo1, 'docs/templates/merge.md', renderTemplate('doc-templates/merge.md', vars1));
+  writeFile(repo1, 'docs/templates/adr.md', renderTemplate('doc-templates/adr.md', vars1));
+  // 确认未安装 stacked-prs.md，且 check-docs 零断链返回 0
+  assert.ok(!fs.existsSync(path.join(repo1, 'docs/handbook/stacked-prs.md')));
+  assert.equal(runCheckDocsCli([], path.join(repo1, 'scripts')), 0);
+
+  // 组合 2：关闭审阅（reviewMode: none）、启用文档校验（新项目与老项目索引均验证）
+  const repo2 = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-combo-no-review-'));
+  initGitRepo(repo2, 'main');
+  fs.cpSync(path.join(SCRIPTS_ROOT, 'check-docs.mjs'), path.join(repo2, 'scripts/check-docs.mjs'));
+  fs.cpSync(path.join(SCRIPTS_ROOT, 'check-docs.config.json'), path.join(repo2, 'scripts/check-docs.config.json'));
+
+  const vars2 = {
+    DATE: '2026-12-09',
+    REPO: 'example/no-review',
+    DEFAULT_BRANCH: 'main',
+    REVIEW_MODE: 'none',
+    SCRIPTS_DIR: 'scripts',
+    SKILLS_DIR: 'skills',
+    AGENT_ENTRY_DOCS: '[CODEX.md](../CODEX.md)',
+    GLOSSARY_ENTRY: 'GLOSSARY.md',
+    PROJECT_EXTRA_SOURCES: '架构规范',
+    ...buildSwitchVars({ reviewMode: 'none', enableStackedPrs: false, workflowDir: 'docs' }),
+  };
+  writeFile(repo2, 'AGENTS.md', '# 规则\n');
+  writeFile(repo2, 'CODEX.md', '# Codex\n');
+  writeFile(repo2, 'GLOSSARY.md', renderTemplate('GLOSSARY.md', vars2));
+  writeFile(repo2, 'skills/README.md', renderTemplate('../base-skills/README.md', vars2));
+  writeFile(repo2, 'docs/README.md', renderTemplate('docs-README.md', vars2));
+  writeFile(repo2, 'docs/templates/adr.md', renderTemplate('doc-templates/adr.md', vars2));
+  assert.ok(!fs.existsSync(path.join(repo2, 'docs/handbook/pr-comments.md')));
+  assert.ok(!fs.existsSync(path.join(repo2, 'docs/templates/review.md')));
+  assert.equal(runCheckDocsCli([], path.join(repo2, 'scripts')), 0);
 });
