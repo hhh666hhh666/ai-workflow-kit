@@ -19,6 +19,7 @@ import {
   secretFingerprint,
   slugify,
   stripCode,
+  unquoteGitPath,
 } from '../check-docs.mjs';
 
 function makeRepo(prefix = 'check-docs-') {
@@ -408,4 +409,62 @@ test('--staged 模式从暂存快照加载仓内默认配置；显式 --config �
   const extCfgPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ext-cfg-')), 'custom.json');
   fs.writeFileSync(extCfgPath, JSON.stringify(oldCfg));
   assert.equal(runCli(['--staged', '--config', extCfgPath], path.join(root, 'scripts', 'ai')), 0);
+});
+
+test('前导空格文件名在工作区与暂存区双视图下增量新增命中均准确阻断', () => {
+  assert.equal(unquoteGitPath(' leading.txt\t'), ' leading.txt');
+  assert.equal(unquoteGitPath(' leading.txt'), ' leading.txt');
+
+  const root = makeRepo('check-leading-space-');
+  const rel = ' leading-secret.txt';
+  writeFile(root, rel, 'safe=1\n');
+  execFileSync('git', ['add', '--', rel], { cwd: root });
+  execFileSync('git', ['commit', '-qm', 'base leading space'], { cwd: root });
+
+  const cfg = { ...DEFAULT_CONFIG, managedRoots: [], secretScanMode: 'changed' };
+  const sWork = ['ghp', 'L1e2A3d4I5n6G7s8P9a0C1e2W3o4R5k6T7r8'].join('_');
+  const sStage = ['AKIA', 'LEAD1234567890AB'].join('');
+
+  // 1. 工作区视图新增命中
+  writeFile(root, rel, `safe=1\nwork=${sWork}\n`);
+  const rWork = run(root, { config: cfg });
+  assert.equal(rWork.errors.length, 1);
+  assert.equal(rWork.legacySecrets.length, 0);
+  assert.ok(rWork.errors[0].includes(`${rel}:2:`));
+
+  // 2. 暂存区视图新增命中（且工作区改回干净）
+  writeFile(root, rel, `safe=1\nstage=${sStage}\n`);
+  execFileSync('git', ['add', '--', rel], { cwd: root });
+  writeFile(root, rel, 'safe=1\n');
+  const rStage = run(root, { config: cfg, stagedOnly: true });
+  assert.equal(rStage.errors.length, 1);
+  assert.equal(rStage.legacySecrets.length, 0);
+  assert.ok(rStage.errors[0].includes(`${rel}:2 (staged):`));
+});
+
+test('设置了 -diff 属性的小文本文件：旧命中继续单列提醒，新增命中准确阻断', () => {
+  const root = makeRepo('check-nodiff-attr-');
+  const legacyKey = ['ark', 'aaaa1111', '2222', '3333', '4444', '555566667777'].join('-');
+  const addedKey = ['ghp', 'N1o2D3i4F5f6N7e8W9k0E1y2S3e4C5r6E7t8'].join('_');
+  writeFile(root, '.gitattributes', '*.nodiff -diff\n');
+  writeFile(root, 'config/app.nodiff', `legacy=${legacyKey}\n`);
+  execFileSync('git', ['add', '.'], { cwd: root });
+  execFileSync('git', ['commit', '-qm', 'baseline nodiff'], { cwd: root });
+
+  const cfg = { ...DEFAULT_CONFIG, managedRoots: [], secretScanMode: 'changed' };
+
+  // 仅改动无关注释行，保留旧密钥：旧命中继续提醒，不阻断
+  writeFile(root, 'config/app.nodiff', `# note\nlegacy=${legacyKey}\n`);
+  const rKeep = run(root, { config: cfg });
+  assert.deepEqual(rKeep.errors, []);
+  assert.equal(rKeep.legacySecrets.length, 1);
+  assert.ok(rKeep.legacySecrets[0].includes('config/app.nodiff:2:'));
+
+  // 新增一个新密钥：旧命中继续进 legacySecrets，新命中必须进 errors 阻断
+  writeFile(root, 'config/app.nodiff', `# note\nlegacy=${legacyKey}\nadded=${addedKey}\n`);
+  const rAdded = run(root, { config: cfg });
+  assert.equal(rAdded.errors.length, 1, `预期阻断新增密钥，实际：\n${rAdded.errors.join('\n')}`);
+  assert.ok(rAdded.errors[0].includes('config/app.nodiff:3:'));
+  assert.equal(rAdded.legacySecrets.length, 1);
+  assert.ok(rAdded.legacySecrets[0].includes('config/app.nodiff:2:'));
 });

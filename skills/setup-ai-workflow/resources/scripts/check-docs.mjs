@@ -78,9 +78,10 @@ function gitHasCommit(root, ref) {
   }
 }
 
-/** 解码 Git diff 中可能被 C-style 引号包裹的路径（兼容中文八进制转义、空格与双引号）。 */
+/** 解码 Git diff 中可能被 C-style 引号包裹的路径（保留文件名首尾空格，仅去除 Git 末尾 \t 分隔符）。 */
 export function unquoteGitPath(raw) {
-  const s = raw.trim();
+  let s = raw.replace(/\r$/, '');
+  if (s.endsWith('\t')) s = s.slice(0, -1);
   if (!(s.startsWith('"') && s.endsWith('"'))) return s;
   const inner = s.slice(1, -1);
   const bytes = [];
@@ -108,6 +109,21 @@ export function unquoteGitPath(raw) {
     else bytes.push(...Buffer.from(next, 'utf8'));
   }
   return Buffer.from(bytes).toString('utf8');
+}
+
+/** 读取指定提交树的条目映射：Map<relPath, { mode, type, oid }>（NUL 分隔原样路径，免疫前导空格与引号转义）。 */
+function readTreeMap(root, ref) {
+  const out = gitExec(root, ['ls-tree', '-r', '-z', ref]);
+  const map = new Map();
+  for (const entry of out.split('\0')) {
+    if (!entry) continue;
+    const tab = entry.indexOf('\t');
+    if (tab < 0) continue;
+    const [mode, type, oid] = entry.slice(0, tab).split(' ');
+    const rel = entry.slice(tab + 1);
+    map.set(rel, { mode, type, oid });
+  }
+  return map;
 }
 
 /** 读取暂存索引条目映射：Map<relPath, { mode, oid }>。 */
@@ -592,7 +608,7 @@ export function parseAddedLinesFromDiff(diffText, options = {}) {
 
     if (inHeader && line.startsWith('+++ ')) {
       const rawTarget = line.slice(4);
-      if (rawTarget.trim() === '/dev/null') {
+      if (rawTarget === '/dev/null' || rawTarget === '/dev/null\t') {
         currentFile = null;
         continue;
       }
@@ -672,8 +688,79 @@ export function collectChangedLines(root, diffBase = null) {
   };
 }
 
-function scanBufferLines(rel, buf, rules, allowlist, isNewLineFn, mode, sourceTag, seenKeys, blocking, legacy, maxBytes) {
+/** 收集暂存区与工作区的变动文件路径集合（全量使用 NUL 分隔 --name-only -z，免疫前缀配置、前导空格与 -diff 属性）。 */
+function collectChangedFileSets(root, diffBase = null) {
+  const hasHead = gitHasCommit(root, 'HEAD');
+  if (diffBase && !gitHasCommit(root, diffBase)) {
+    throw new Error(`无效的 --diff-base 基准引用：${diffBase}`);
+  }
+
+  const untracked = new Set(gitExec(root, ['ls-files', '-o', '--exclude-standard', '-z']).split('\0').filter(Boolean));
+
+  if (!hasHead && !diffBase) {
+    return {
+      hasHead: false,
+      baseRef: null,
+      untracked,
+      stagedChanged: new Set(),
+      worktreeChanged: new Set(),
+      treatAllAsNew: true,
+    };
+  }
+
+  const ref = diffBase ?? 'HEAD';
+  const stagedChanged = new Set(
+    gitExec(root, ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR', '--no-renames', ref, '--'])
+      .split('\0')
+      .filter(Boolean),
+  );
+  let worktreeChanged = new Set(
+    gitExec(root, ['diff', '--name-only', '-z', '--diff-filter=ACMR', '--no-renames', ref, '--'])
+      .split('\0')
+      .filter(Boolean),
+  );
+  let baseRef = ref;
+
+  if (!diffBase && stagedChanged.size === 0 && worktreeChanged.size === 0 && untracked.size === 0 && gitHasCommit(root, 'HEAD~1')) {
+    baseRef = 'HEAD~1';
+    worktreeChanged = new Set(
+      gitExec(root, ['diff', '--name-only', '-z', '--diff-filter=ACMR', '--no-renames', 'HEAD~1', 'HEAD', '--'])
+        .split('\0')
+        .filter(Boolean),
+    );
+  }
+
+  return {
+    hasHead,
+    baseRef,
+    untracked,
+    stagedChanged,
+    worktreeChanged,
+    treatAllAsNew: false,
+  };
+}
+
+/** 统计一份文本 buffer 中每个 (rule, fingerprint) 的命中次数（用于基准 vs 当前内容的多重集增量比对）。 */
+function countSecretHits(rel, buf, rules, allowlist, maxBytes) {
+  const counts = new Map();
+  if (!buf || buf.length > maxBytes || buf.includes(0)) return counts;
+  const lines = buf.toString('utf8').split('\n');
+  for (const line of lines) {
+    for (const rule of rules) {
+      for (const m of line.matchAll(rule.pattern)) {
+        const fp = secretFingerprint(m[0]);
+        if (isAllowlisted(allowlist, rule.name, rel, fp)) continue;
+        const key = `${rule.name}|${fp}`;
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+    }
+  }
+  return counts;
+}
+
+function scanBufferLines(rel, buf, rules, allowlist, baseCounts, isChangedFile, mode, sourceTag, seenKeys, blocking, legacy, maxBytes) {
   if (buf.length > maxBytes || buf.includes(0)) return;
+  const remaining = baseCounts ? new Map(baseCounts) : null;
   const lines = buf.toString('utf8').split('\n');
   lines.forEach((line, i) => {
     const lineNo = i + 1;
@@ -682,7 +769,21 @@ function scanBufferLines(rel, buf, rules, allowlist, isNewLineFn, mode, sourceTa
       for (const m of line.matchAll(rule.pattern)) {
         const fp = secretFingerprint(m[0]);
         if (isAllowlisted(allowlist, rule.name, rel, fp)) continue;
-        const isBlocking = mode === 'all' || isNewLineFn(lineNo);
+        let isBlocking;
+        if (mode === 'all') {
+          isBlocking = true;
+        } else if (!isChangedFile) {
+          isBlocking = false;
+        } else {
+          const hitKey = `${rule.name}|${fp}`;
+          const rem = remaining?.get(hitKey) ?? 0;
+          if (rem > 0) {
+            remaining.set(hitKey, rem - 1);
+            isBlocking = false;
+          } else {
+            isBlocking = true;
+          }
+        }
         const dedupeKey = `${rel}|${lineNo}|${rule.name}|${fp}|${isBlocking ? 'B' : 'L'}`;
         if (seenKeys.has(dedupeKey)) continue;
         seenKeys.add(dedupeKey);
@@ -697,9 +798,10 @@ function scanBufferLines(rel, buf, rules, allowlist, isNewLineFn, mode, sourceTa
 
 /**
  * 扫描仓库暂存区与工作区文本文件：
- * - 读取暂存对象前先通过 git cat-file --batch-check 校验类型与大小，跳过非 blob 或超过 maxScanBytes 的对象；
- * - 除 options.stagedOnly 为 true 外，再扫描工作区已跟踪及未跟踪文件；
- * - 返回 { blocking: string[], legacy: string[] }。
+ * - 读取暂存对象与基准对象前均先通过 git cat-file --batch-check 校验类型与大小，跳过非 blob 或超限对象；
+ * - changed 模式以 NUL 分隔的变动路径列表 + 基准对象内容多重集比对区分历史存量与新增命中，
+ *   天然免疫 diff 前缀配置、文件名前导空格、正文 +++ 行与 .gitattributes 的 -diff 属性；
+ * - 除 options.stagedOnly 为 true 外，再扫描工作区已跟踪及未跟踪文件。
  */
 export function scanSecrets(root, config = DEFAULT_CONFIG, options = {}) {
   const maxBytes = options.maxScanBytes ?? MAX_SCAN_BYTES;
@@ -711,7 +813,32 @@ export function scanSecrets(root, config = DEFAULT_CONFIG, options = {}) {
   if (options.diffBase && !gitHasCommit(root, options.diffBase)) {
     throw new Error(`无效的 --diff-base 基准引用：${options.diffBase}`);
   }
-  const changed = mode === 'changed' ? collectChangedLines(root, options.diffBase ?? null) : null;
+  const changed = mode === 'changed' ? collectChangedFileSets(root, options.diffBase ?? null) : null;
+
+  // 预计算本次变动文件的基准提交命中计数（仅对实际改动且 <= maxBytes 的基准 blob 读取内容）
+  const baseCountsMap = new Map();
+  if (changed && !changed.treatAllAsNew && changed.baseRef) {
+    const allChangedPaths = new Set([...changed.stagedChanged, ...(options.stagedOnly ? [] : changed.worktreeChanged)]);
+    if (allChangedPaths.size > 0) {
+      const baseTree = readTreeMap(root, changed.baseRef);
+      const baseOids = [];
+      for (const rel of allChangedPaths) {
+        if (skip.includes(rel)) continue;
+        const entry = baseTree.get(rel);
+        if (entry && entry.type === 'blob' && entry.mode !== '160000') baseOids.push(entry.oid);
+      }
+      const baseOidInfo = batchInspectOids(root, baseOids);
+      for (const rel of allChangedPaths) {
+        if (skip.includes(rel)) continue;
+        const entry = baseTree.get(rel);
+        if (!entry || entry.type !== 'blob' || entry.mode === '160000') continue;
+        const meta = baseOidInfo.get(entry.oid);
+        if (!meta || meta.type !== 'blob' || meta.size > maxBytes) continue;
+        const baseBuf = gitExec(root, ['cat-file', 'blob', entry.oid], { buffer: true });
+        baseCountsMap.set(rel, countSecretHits(rel, baseBuf, rules, allowlist, maxBytes));
+      }
+    }
+  }
 
   const blocking = [];
   const legacy = [];
@@ -735,9 +862,9 @@ export function scanSecrets(root, config = DEFAULT_CONFIG, options = {}) {
     const meta = oidInfo.get(item.oid);
     if (!meta || meta.type !== 'blob' || meta.size > maxBytes) continue;
     const buf = gitExec(root, ['cat-file', 'blob', item.oid], { buffer: true });
-    const isNewStaged = (lineNo) =>
-      changed.treatAllStagedAsNew || (changed.stagedAdded.get(rel)?.has(lineNo) ?? false);
-    scanBufferLines(rel, buf, rules, allowlist, isNewStaged, mode, 'staged', seenKeys, blocking, legacy, maxBytes);
+    const isChangedStaged = changed ? changed.treatAllAsNew || changed.stagedChanged.has(rel) : true;
+    const baseCounts = changed && !changed.treatAllAsNew ? baseCountsMap.get(rel) ?? null : null;
+    scanBufferLines(rel, buf, rules, allowlist, baseCounts, isChangedStaged, mode, 'staged', seenKeys, blocking, legacy, maxBytes);
   }
 
   if (options.stagedOnly) {
@@ -757,11 +884,11 @@ export function scanSecrets(root, config = DEFAULT_CONFIG, options = {}) {
     }
     if (!st.isFile() || st.size > maxBytes) continue;
     const buf = fs.readFileSync(abs);
-    const isNewWorktree = (lineNo) =>
-      changed.treatAllWorktreeAsNew ||
-      changed.untracked.has(rel) ||
-      (changed.worktreeAdded.get(rel)?.has(lineNo) ?? false);
-    scanBufferLines(rel, buf, rules, allowlist, isNewWorktree, mode, '', seenKeys, blocking, legacy, maxBytes);
+    const isChangedWorktree = changed
+      ? changed.treatAllAsNew || changed.untracked.has(rel) || changed.worktreeChanged.has(rel)
+      : true;
+    const baseCounts = changed && !changed.treatAllAsNew && !changed.untracked.has(rel) ? baseCountsMap.get(rel) ?? null : null;
+    scanBufferLines(rel, buf, rules, allowlist, baseCounts, isChangedWorktree, mode, '', seenKeys, blocking, legacy, maxBytes);
   }
 
   return { blocking, legacy };
