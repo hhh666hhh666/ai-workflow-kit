@@ -1,0 +1,136 @@
+// sync-skills.mjs 单元测试：同步、增量更新、删除、同名未托管保护、显式接管、Git 工作树与干扰目录定位。
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { MANIFEST, applySync, findRepoRoot, hashDir, listSkills, planSync, runCli, within } from '../sync-skills.mjs';
+
+function makeTmpDir(prefix = 'sync-skills-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function writeFile(root, rel, content) {
+  const abs = path.join(root, rel);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, content);
+}
+
+function initGitRepo(root) {
+  execFileSync('git', ['init', '-q'], { cwd: root });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: root });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: root });
+}
+
+test('首次同步、无改动跳过、内容变更更新、仓库删除后清理', () => {
+  const dir = makeTmpDir();
+  const src = path.join(dir, 'skills');
+  const dst = path.join(dir, '.claude', 'skills');
+  writeFile(src, 'alpha/SKILL.md', '# alpha v1\n');
+  writeFile(src, 'beta/SKILL.md', '# beta v1\n');
+
+  const p1 = planSync(src, dst);
+  assert.deepEqual(p1.copy, ['alpha', 'beta']);
+  assert.deepEqual(p1.remove, []);
+  assert.deepEqual(p1.clash, []);
+  applySync(src, dst, p1);
+
+  assert.equal(fs.readFileSync(path.join(dst, 'alpha/SKILL.md'), 'utf8'), '# alpha v1\n');
+  assert.ok(fs.existsSync(path.join(dst, MANIFEST)));
+
+  const p2 = planSync(src, dst);
+  assert.deepEqual(p2.copy, []);
+  assert.deepEqual(p2.remove, []);
+  assert.deepEqual(p2.clash, []);
+
+  // 修改 alpha，删除 beta
+  writeFile(src, 'alpha/SKILL.md', '# alpha v2\n');
+  fs.rmSync(path.join(src, 'beta'), { recursive: true, force: true });
+  const p3 = planSync(src, dst);
+  assert.deepEqual(p3.copy, ['alpha']);
+  assert.deepEqual(p3.remove, ['beta']);
+  applySync(src, dst, p3);
+
+  assert.equal(fs.readFileSync(path.join(dst, 'alpha/SKILL.md'), 'utf8'), '# alpha v2\n');
+  assert.ok(!fs.existsSync(path.join(dst, 'beta')));
+});
+
+test('同名未托管本地技能记入 clash 且保留本地内容不覆盖；--adopt 可显式接管', () => {
+  const dir = makeTmpDir();
+  const src = path.join(dir, 'skills');
+  const dst = path.join(dir, '.claude', 'skills');
+  writeFile(src, 'alpha/SKILL.md', '# repo alpha\n');
+  writeFile(src, 'beta/SKILL.md', '# repo beta\n');
+  // 预置未登记在清单中的同名本地技能 alpha，及独立本地技能 manual-only
+  writeFile(dst, 'alpha/SKILL.md', '# local custom alpha\n');
+  writeFile(dst, 'manual-only/SKILL.md', '# manual only\n');
+
+  const p1 = planSync(src, dst);
+  assert.deepEqual(p1.clash, ['alpha']);
+  assert.deepEqual(p1.copy, ['beta']);
+  applySync(src, dst, p1);
+
+  // 本地同名技能和独立手工技能均完整保留，且 alpha 未进入托管清单
+  assert.equal(fs.readFileSync(path.join(dst, 'alpha/SKILL.md'), 'utf8'), '# local custom alpha\n');
+  assert.equal(fs.readFileSync(path.join(dst, 'manual-only/SKILL.md'), 'utf8'), '# manual only\n');
+  assert.equal(fs.readFileSync(path.join(dst, 'beta/SKILL.md'), 'utf8'), '# repo beta\n');
+  const manifest = JSON.parse(fs.readFileSync(path.join(dst, MANIFEST), 'utf8')).skills;
+  assert.ok(!('alpha' in manifest));
+  assert.ok('beta' in manifest);
+
+  // --check 在未解决 clash 时返回非零退出码
+  initGitRepo(dir);
+  assert.equal(runCli(['--check'], path.join(dir, 'scripts')), 1);
+
+  // 显式 --adopt 接管后，alpha 归脚本托管且 --check 返回 0
+  assert.equal(runCli(['--adopt', 'alpha'], path.join(dir, 'scripts')), 0);
+  assert.equal(fs.readFileSync(path.join(dst, 'alpha/SKILL.md'), 'utf8'), '# repo alpha\n');
+  assert.equal(runCli(['--check'], path.join(dir, 'scripts')), 0);
+});
+
+test('根目录定位：scripts/ai/ 下存在干扰目录 scripts/skills/ 时仍定位到 Git 根目录', () => {
+  const root = makeTmpDir('sync-root-');
+  initGitRepo(root);
+  writeFile(root, 'skills/gamma/SKILL.md', '# gamma\n');
+  // 干扰目录：scripts/skills/
+  writeFile(root, 'scripts/skills/decoy/SKILL.md', '# decoy\n');
+  const aiScriptsDir = path.join(root, 'scripts', 'ai');
+  fs.mkdirSync(aiScriptsDir, { recursive: true });
+
+  assert.equal(fs.realpathSync(findRepoRoot(aiScriptsDir)), fs.realpathSync(root));
+  assert.equal(runCli([], aiScriptsDir), 0);
+  assert.ok(fs.existsSync(path.join(root, '.claude', 'skills', 'gamma', 'SKILL.md')));
+  assert.ok(!fs.existsSync(path.join(root, '.claude', 'skills', 'decoy')));
+  assert.equal(runCli(['--check'], aiScriptsDir), 0);
+});
+
+test('根目录定位：关联 git worktree（.git 为文件）中正确定位到 worktree 根目录', () => {
+  const mainRepo = makeTmpDir('sync-main-');
+  const wtRepo = path.join(makeTmpDir('sync-wt-parent-'), 'wt-branch');
+  initGitRepo(mainRepo);
+  writeFile(mainRepo, 'skills/delta/SKILL.md', '# delta\n');
+  writeFile(mainRepo, 'scripts/ai/.keep', '');
+  execFileSync('git', ['add', '.'], { cwd: mainRepo });
+  execFileSync('git', ['commit', '-qm', 'init'], { cwd: mainRepo });
+  execFileSync('git', ['worktree', 'add', '-q', '-b', 'feat-wt', wtRepo], { cwd: mainRepo });
+
+  // 确认 worktree 里的 .git 是文件而非目录
+  assert.ok(fs.statSync(path.join(wtRepo, '.git')).isFile());
+  const wtScriptsDir = path.join(wtRepo, 'scripts', 'ai');
+  assert.equal(fs.realpathSync(findRepoRoot(wtScriptsDir)), fs.realpathSync(wtRepo));
+  assert.equal(runCli([], wtScriptsDir), 0);
+  assert.ok(fs.existsSync(path.join(wtRepo, '.claude', 'skills', 'delta', 'SKILL.md')));
+  assert.ok(!fs.existsSync(path.join(mainRepo, '.claude', 'skills', 'delta', 'SKILL.md')));
+});
+
+test('换行符归一化哈希、大小写重名拦截与重叠路径防护', () => {
+  const dir = makeTmpDir();
+  writeFile(dir, 'a/SKILL.md', 'line1\nline2\n');
+  writeFile(dir, 'b/SKILL.md', 'line1\r\nline2\r\n');
+  assert.equal(hashDir(path.join(dir, 'a')), hashDir(path.join(dir, 'b')));
+  assert.deepEqual(listSkills(dir), ['a', 'b']);
+  assert.ok(within('/a/b', '/a/b/c', path.posix));
+  assert.ok(!within('/a/b', '/a/bc', path.posix));
+  assert.throws(() => planSync(path.join(dir, 'a'), path.join(dir, 'a', 'sub')));
+});

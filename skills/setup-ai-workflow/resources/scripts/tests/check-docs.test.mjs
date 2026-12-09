@@ -1,0 +1,205 @@
+// check-docs.mjs 单元测试：managedRoots、checkLinksScope、YAML/锚点/断链、默认无整文件豁免、精细 allowlist、存量/增量密钥分层、worktree 定位。
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import {
+  DEFAULT_CONFIG,
+  SECRET_PATTERNS,
+  findRepoRoot,
+  frontMatter,
+  headingSlugs,
+  indexCandidates,
+  links,
+  phraseHits,
+  run,
+  runCli,
+  secretFingerprint,
+  slugify,
+  stripCode,
+} from '../check-docs.mjs';
+
+function makeRepo(prefix = 'check-docs-') {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  execFileSync('git', ['init', '-q'], { cwd: root });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: root });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: root });
+  return root;
+}
+
+function writeFile(root, rel, text) {
+  const abs = path.join(root, rel);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, text);
+}
+
+const HEAD = (type = 'spec', status = 'active') => `---\ntype: ${type}\nstatus: ${status}\nupdated: 2026-12-09\n---\n\n`;
+
+test('YAML 头、锚点与链接解析', () => {
+  assert.deepEqual(frontMatter('---\ntype: spec   # 规范\nstatus: active\nupdated: 2026-12-09\n---\n\n# 标题\n'), {
+    type: 'spec',
+    status: 'active',
+    updated: '2026-12-09',
+  });
+  assert.equal(frontMatter('# 标题\n'), null);
+  assert.equal(slugify('二、核心接口：`check-docs.mjs`'), '二核心接口check-docsmjs');
+  assert.deepEqual([...headingSlugs('# 类型\n## 类型\n```\n# 代码里的不算\n```\n')], ['类型', '类型-1']);
+  const text = '见 [方案](plans/a.md#二原则) 和 ![图](x.png)\n`[假的](no.md)`\n';
+  assert.deepEqual(
+    links(text).map((l) => l.target),
+    ['plans/a.md#二原则', 'x.png'],
+  );
+  assert.equal(stripCode('a `b` c').length, 'a `b` c'.length);
+  assert.deepEqual(phraseHits('正文写了彻底\n「彻底」和 `彻底` 不算\n', ['彻底']), [{ word: '彻底', line: 1 }]);
+});
+
+test('managedRoots 支持四种配置：单仓、多模块通配、老项目隔离子目录、空数组', () => {
+  assert.deepEqual(indexCandidates('docs/plans/a.md', ['docs']), ['docs/plans/README.md', 'docs/README.md']);
+  assert.deepEqual(indexCandidates('docs/README.md', ['docs']), []);
+  assert.deepEqual(indexCandidates('packages/web/docs/api.md', ['docs', 'packages/*/docs']), [
+    'packages/web/docs/README.md',
+    'packages/web/README.md',
+  ]);
+  assert.deepEqual(indexCandidates('docs/ai-workflow/handbook/pr.md', ['docs/ai-workflow']), [
+    'docs/ai-workflow/handbook/README.md',
+    'docs/ai-workflow/README.md',
+  ]);
+  assert.deepEqual(indexCandidates('docs/legacy-api.md', ['docs/ai-workflow']), []);
+  assert.deepEqual(indexCandidates('docs/anything.md', []), []);
+});
+
+test('新项目全量模式：检出缺头、断链、锚点错、未入地图、入口带头与超限提醒', () => {
+  const root = makeRepo();
+  writeFile(root, 'AGENTS.md', '---\nx: 1\n---\n# 规则\n\n这是一段超长测试文本\n');
+  writeFile(root, 'docs/README.md', '# 地图\n\n- [好](good.md)\n- [断](missing.md)\n');
+  writeFile(root, 'docs/good.md', `${HEAD()}# 好\n\n## 小节\n\n[对](#小节) [错](#没有)\n`);
+  writeFile(root, 'docs/bad.md', '# 缺头也没进地图\n');
+
+  const { errors, warnings } = run(root, {
+    config: { ...DEFAULT_CONFIG, agentsMaxBytes: 10 },
+  });
+  const has = (s) => assert.ok(errors.some((e) => e.includes(s)), `应报：${s}\n实际：\n${errors.join('\n')}`);
+  has('AGENTS.md: 入口文件不写 YAML 头');
+  has('docs/README.md:4: 链接目标不存在：missing.md');
+  has('锚点不存在：#没有');
+  has('docs/bad.md: 缺 YAML 头');
+  has('docs/bad.md: 没有出现在文档地图里');
+  assert.ok(warnings.some((w) => w.startsWith('AGENTS.md:')));
+});
+
+test('老项目隔离模式（managedRoots + checkLinksScope: managed）：不因历史老文档报错', () => {
+  const root = makeRepo();
+  writeFile(root, 'AGENTS.md', '# 规则\n\n' + '很长的历史规则内容'.repeat(20) + '\n');
+  // 历史老文档：无 YAML 头、带断链、带夸张词，均应豁免
+  writeFile(root, 'docs/legacy-api.md', '# 旧接口文档\n\n彻底优化见 [失效链接](gone.md)\n');
+  writeFile(root, 'docs/ai-workflow/README.md', '# AI 协作\n\n- [手册](handbook/pr.md)\n');
+  writeFile(root, 'docs/ai-workflow/handbook/pr.md', `${HEAD('guide')}# 手册\n`);
+
+  const cfg = {
+    ...DEFAULT_CONFIG,
+    managedRoots: ['docs/ai-workflow'],
+    checkLinksScope: 'managed',
+    agentsMaxBytes: 64,
+  };
+  const { errors, warnings } = run(root, { config: cfg });
+  assert.deepEqual(errors, []);
+  assert.ok(warnings.some((w) => w.startsWith('AGENTS.md:')));
+});
+
+test('默认配置 secretScanSkip 为空：scripts/ 和 scripts/ai/ 下的校验脚本、配置和测试新增密钥均能阻断', () => {
+  assert.deepEqual(DEFAULT_CONFIG.secretScanSkip, []);
+  const root = makeRepo();
+  const fakeGh = ['ghp', 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'].join('_');
+  const fakeAws = ['AKIA', '1234567890ABCDEF'].join('');
+  const fakeSk = ['sk', 'abcdefghijklmnopqrstuvwxyz1234567890'].join('-');
+
+  writeFile(root, 'scripts/ai/check-docs.mjs', `// accidental: ${fakeGh}\n`);
+  writeFile(root, 'scripts/ai/check-docs.config.json', JSON.stringify({ ...DEFAULT_CONFIG, managedRoots: [], note: fakeAws }));
+  writeFile(root, 'scripts/ai/tests/check-docs.test.mjs', `// leaked: ${fakeSk}\n`);
+
+  const { errors } = run(root, { scriptDir: path.join(root, 'scripts', 'ai') });
+  assert.ok(errors.some((e) => e.startsWith('scripts/ai/check-docs.mjs:1: 疑似密钥 [github-token]')));
+  assert.ok(errors.some((e) => e.startsWith('scripts/ai/check-docs.config.json:1: 疑似密钥 [aws-access-key]')));
+  assert.ok(errors.some((e) => e.startsWith('scripts/ai/tests/check-docs.test.mjs:1: 疑似密钥 [sk-token]')));
+});
+
+test('精细 secretAllowlist（rule + path + fingerprint）仅放行匹配项，不放行同文件新增泄露', () => {
+  const root = makeRepo();
+  const sample1 = ['ghp', '111122223333444455556666777788889999'].join('_');
+  const sample2 = ['ghp', 'aaaaBBBBccccDDDDeeeeFFFFggggHHHHiiii'].join('_');
+  writeFile(root, 'src/demo.txt', `first=${sample1}\nsecond=${sample2}\n`);
+
+  const cfg = {
+    ...DEFAULT_CONFIG,
+    managedRoots: [],
+    secretAllowlist: [{ rule: 'github-token', path: 'src/demo.txt', fingerprint: secretFingerprint(sample1) }],
+  };
+  const { errors } = run(root, { config: cfg });
+  assert.equal(errors.length, 1);
+  assert.ok(errors[0].includes('src/demo.txt:2:'));
+});
+
+test('老项目 secretScanMode: changed 仅阻断本次新增命中，历史存量单列提醒', () => {
+  const root = makeRepo();
+  const legacyKey = ['ark', 'deadbeef', '1234', '5678', '9abc', 'def012345678'].join('-');
+  const newConn = ['jdbc:mysql://db.internal:3306/app?user=root&', 'password=SuperSecret99'].join('');
+  writeFile(root, 'backend/old.yml', `legacy_key: ${legacyKey}\n`);
+  execFileSync('git', ['add', '.'], { cwd: root });
+  execFileSync('git', ['commit', '-qm', 'legacy baseline'], { cwd: root });
+
+  // 仅存在历史存量时：errors 为空，legacySecrets 单列报告
+  const cfg = { ...DEFAULT_CONFIG, managedRoots: [], secretScanMode: 'changed' };
+  const r1 = run(root, { config: cfg });
+  assert.deepEqual(r1.errors, []);
+  assert.equal(r1.legacySecrets.length, 1);
+  assert.ok(r1.warnings.some((w) => w.includes('历史存量') && w.includes('backend/old.yml:1')));
+
+  // 新增一行疑似密钥（工作区修改或未跟踪文件）立即阻断
+  writeFile(root, 'backend/new.yml', `url: ${newConn}\n`);
+  const r2 = run(root, { config: cfg });
+  assert.equal(r2.errors.length, 1);
+  assert.ok(r2.errors[0].includes('backend/new.yml:1: 疑似密钥 [conn-string-password]'));
+  assert.equal(r2.legacySecrets.length, 1);
+
+  // 环境变量占位符连接串不误报
+  writeFile(root, 'backend/new.yml', 'url: jdbc:mysql://db.internal:3306/app?user=root&password=${DB_PASSWORD}\n');
+  const r3 = run(root, { config: cfg });
+  assert.deepEqual(r3.errors, []);
+});
+
+test('关联 git worktree 中 scripts/ai/ 自动定位工作树根并加载同级配置', () => {
+  const mainRepo = makeRepo('check-main-');
+  const wtRepo = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'check-wt-')), 'wt');
+  writeFile(mainRepo, 'docs/legacy.md', '# 无头老文档\n');
+  writeFile(mainRepo, 'docs/ai-workflow/README.md', '# 协作\n\n- [指南](guide.md)\n');
+  writeFile(mainRepo, 'docs/ai-workflow/guide.md', `${HEAD('guide')}# 指南\n`);
+  writeFile(
+    mainRepo,
+    'scripts/ai/check-docs.config.json',
+    JSON.stringify({ ...DEFAULT_CONFIG, managedRoots: ['docs/ai-workflow'], checkLinksScope: 'managed' }),
+  );
+  execFileSync('git', ['add', '.'], { cwd: mainRepo });
+  execFileSync('git', ['commit', '-qm', 'init'], { cwd: mainRepo });
+  execFileSync('git', ['worktree', 'add', '-q', '-b', 'wt-check', wtRepo], { cwd: mainRepo });
+
+  const wtScriptDir = path.join(wtRepo, 'scripts', 'ai');
+  assert.equal(fs.realpathSync(findRepoRoot(wtScriptDir)), fs.realpathSync(wtRepo));
+  assert.equal(runCli([], wtScriptDir), 0);
+});
+
+test('密钥正则与脚本自身零自触发检查', () => {
+  const hit = (s) => SECRET_PATTERNS.some((re) => re.test(s));
+  assert.ok(hit(['-----BEGIN ', 'RSA PRIVATE KEY-----'].join('')));
+  assert.ok(hit(['github', 'pat', '11ABCDEFG0123456789_abcdefghijklmnop'].join('_')));
+  assert.ok(hit(['redis://:', 'SuperSecret99@127.0.0.1:6379'].join('')));
+  assert.ok(!hit('jdbc:mysql://localhost:3306/app?password=${DB_PASS}'));
+  assert.ok(!hit('redis://:${REDIS_PASSWORD}@127.0.0.1:6379'));
+  assert.ok(!hit('mysql://localhost:3306/app'));
+  // 确保 check-docs.mjs 自身不会触发任何内置正则
+  const selfText = fs.readFileSync(new URL('../check-docs.mjs', import.meta.url), 'utf8');
+  for (const line of selfText.split('\n')) {
+    assert.ok(!hit(line), `check-docs.mjs 自身触发了密钥正则：${line}`);
+  }
+});
