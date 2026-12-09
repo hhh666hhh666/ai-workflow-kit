@@ -633,15 +633,19 @@ export function parseAddedLinesFromDiff(diffText, options = {}) {
   return added;
 }
 
-/** 列出当前暂存区中有新增或修改（ACMR）的文件相对路径；stagedOnly 且 all 模式返回全部暂存文件。 */
+function isRegularFileMode(mode) {
+  return mode === '100644' || mode === '100755';
+}
+
+/** 列出当前暂存区中有新增、修改或类型变化（ACMRT）的文件相对路径；stagedOnly 且 all 模式返回全部暂存文件。 */
 function listStagedFiles(root, hasHead, diffBase = null, includeAllCached = false) {
   if (includeAllCached) {
     return gitExec(root, ['ls-files', '--cached', '-z']).split('\0').filter(Boolean);
   }
   const args = diffBase
-    ? ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR', '--no-renames', diffBase, '--']
+    ? ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMRT', '--no-renames', diffBase, '--']
     : hasHead
-      ? ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR', '--no-renames', 'HEAD', '--']
+      ? ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMRT', '--no-renames', 'HEAD', '--']
       : ['ls-files', '--cached', '-z'];
   return gitExec(root, args).split('\0').filter(Boolean);
 }
@@ -710,12 +714,12 @@ function collectChangedFileSets(root, diffBase = null) {
 
   const ref = diffBase ?? 'HEAD';
   const stagedChanged = new Set(
-    gitExec(root, ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR', '--no-renames', ref, '--'])
+    gitExec(root, ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMRT', '--no-renames', ref, '--'])
       .split('\0')
       .filter(Boolean),
   );
   let worktreeChanged = new Set(
-    gitExec(root, ['diff', '--name-only', '-z', '--diff-filter=ACMR', '--no-renames', ref, '--'])
+    gitExec(root, ['diff', '--name-only', '-z', '--diff-filter=ACMRT', '--no-renames', ref, '--'])
       .split('\0')
       .filter(Boolean),
   );
@@ -724,7 +728,7 @@ function collectChangedFileSets(root, diffBase = null) {
   if (!diffBase && stagedChanged.size === 0 && worktreeChanged.size === 0 && untracked.size === 0 && gitHasCommit(root, 'HEAD~1')) {
     baseRef = 'HEAD~1';
     worktreeChanged = new Set(
-      gitExec(root, ['diff', '--name-only', '-z', '--diff-filter=ACMR', '--no-renames', 'HEAD~1', 'HEAD', '--'])
+      gitExec(root, ['diff', '--name-only', '-z', '--diff-filter=ACMRT', '--no-renames', 'HEAD~1', 'HEAD', '--'])
         .split('\0')
         .filter(Boolean),
     );
@@ -825,13 +829,13 @@ export function scanSecrets(root, config = DEFAULT_CONFIG, options = {}) {
       for (const rel of allChangedPaths) {
         if (skip.includes(rel)) continue;
         const entry = baseTree.get(rel);
-        if (entry && entry.type === 'blob' && entry.mode !== '160000') baseOids.push(entry.oid);
+        if (entry && entry.type === 'blob' && isRegularFileMode(entry.mode)) baseOids.push(entry.oid);
       }
       const baseOidInfo = batchInspectOids(root, baseOids);
       for (const rel of allChangedPaths) {
         if (skip.includes(rel)) continue;
         const entry = baseTree.get(rel);
-        if (!entry || entry.type !== 'blob' || entry.mode === '160000') continue;
+        if (!entry || entry.type !== 'blob' || !isRegularFileMode(entry.mode)) continue;
         const meta = baseOidInfo.get(entry.oid);
         if (!meta || meta.type !== 'blob' || meta.size > maxBytes) continue;
         const baseBuf = gitExec(root, ['cat-file', 'blob', entry.oid], { buffer: true });
@@ -844,7 +848,7 @@ export function scanSecrets(root, config = DEFAULT_CONFIG, options = {}) {
   const legacy = [];
   const seenKeys = new Set();
 
-  // 1. 扫描暂存区对象：先批量查类型与字节大小，过滤超限对象后再读取内容
+  // 1. 扫描暂存区对象：仅扫描普通文件 blob，先批量查类型与字节大小，过滤超限对象后再读取内容
   const indexMap = options.indexMap ?? readIndexMap(root);
   const includeAllCached = Boolean(options.stagedOnly && mode === 'all');
   const stagedFiles = listStagedFiles(root, hasHead, options.diffBase ?? null, includeAllCached).filter(
@@ -852,13 +856,13 @@ export function scanSecrets(root, config = DEFAULT_CONFIG, options = {}) {
   );
   const oidsToCheck = stagedFiles
     .map((rel) => indexMap.get(rel))
-    .filter((item) => item && item.mode !== '160000')
+    .filter((item) => item && isRegularFileMode(item.mode))
     .map((item) => item.oid);
   const oidInfo = batchInspectOids(root, oidsToCheck);
 
   for (const rel of stagedFiles) {
     const item = indexMap.get(rel);
-    if (!item || item.mode === '160000') continue;
+    if (!item || !isRegularFileMode(item.mode)) continue;
     const meta = oidInfo.get(item.oid);
     if (!meta || meta.type !== 'blob' || meta.size > maxBytes) continue;
     const buf = gitExec(root, ['cat-file', 'blob', item.oid], { buffer: true });

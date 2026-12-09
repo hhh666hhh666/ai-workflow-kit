@@ -468,3 +468,42 @@ test('设置了 -diff 属性的小文本文件：旧命中继续单列提醒，�
   assert.equal(rAdded.legacySecrets.length, 1);
   assert.ok(rAdded.legacySecrets[0].includes('config/app.nodiff:2:'));
 });
+
+test('Git 类型变化 T（已跟踪符号链接变为普通文本文件）：工作区与暂存区双视图新增命中均准确阻断', () => {
+  const root = makeRepo('check-typechange-t-');
+  execFileSync('git', ['config', 'core.symlinks', 'true'], { cwd: root });
+  // 跨平台构造被跟踪的符号链接提交基线（mode 120000）
+  const linkOid = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+    cwd: root,
+    input: 'target.txt',
+    encoding: 'utf8',
+  }).trim();
+  execFileSync('git', ['update-index', '--add', '--cacheinfo', `120000,${linkOid},src/link.txt`], { cwd: root });
+  execFileSync('git', ['commit', '-qm', 'baseline symlink'], { cwd: root });
+
+  const cfg = { ...DEFAULT_CONFIG, managedRoots: [], secretScanMode: 'changed' };
+  const sWork = ['ghp', 'T1y2P3e4C5h6A7n8G9e0W1o2R3k4T5r6E7e8'].join('_');
+  const sStage = ['AKIA', 'TYPE1234567890AB'].join('');
+
+  // 1. 工作区将符号链接替换为普通文本文件（验证 Git 报告 T 状态）
+  writeFile(root, 'src/link.txt', `work=${sWork}\n`);
+  const wtStatus = execFileSync('git', ['diff', '--name-status', 'HEAD', '--'], { cwd: root, encoding: 'utf8' });
+  assert.match(wtStatus, /^T\tsrc\/link\.txt/m);
+
+  const rWork = run(root, { config: cfg });
+  assert.equal(rWork.errors.length, 1, `工作区 T 状态新增命中应阻断，实际：\n${rWork.errors.join('\n')}`);
+  assert.equal(rWork.legacySecrets.length, 0);
+  assert.ok(rWork.errors[0].includes('src/link.txt:1:'));
+
+  // 2. 暂存为普通文本文件（验证 Git 暂存区报告 T 状态），随后工作区改回干净
+  writeFile(root, 'src/link.txt', `stage=${sStage}\n`);
+  execFileSync('git', ['add', 'src/link.txt'], { cwd: root });
+  const stagedStatus = execFileSync('git', ['diff', '--cached', '--name-status', 'HEAD', '--'], { cwd: root, encoding: 'utf8' });
+  assert.match(stagedStatus, /^T\tsrc\/link\.txt/m);
+  writeFile(root, 'src/link.txt', 'clean=1\n');
+
+  const rStage = run(root, { config: cfg, stagedOnly: true });
+  assert.equal(rStage.errors.length, 1, `暂存区 T 状态新增命中应阻断，实际：\n${rStage.errors.join('\n')}`);
+  assert.equal(rStage.legacySecrets.length, 0);
+  assert.ok(rStage.errors[0].includes('src/link.txt:1 (staged):'));
+});
