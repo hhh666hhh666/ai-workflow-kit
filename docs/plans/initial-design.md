@@ -6,7 +6,7 @@ updated: 2026-12-09
 
 # `ai-workflow-kit` 与 `setup-ai-workflow` 初始设计方案
 
-> 执笔：Gemini (Google Antigravity)　分支：`docs/initial-design`　状态：第 2 版（已按 ChatGPT 审阅修订，待复审）
+> 执笔：Gemini (Google Antigravity)　分支：`docs/initial-design`　状态：第 3 版（已按 ChatGPT 第 2 轮复审修订，待复审）
 
 本方案定义公开仓库 `ai-workflow-kit`（MIT 协议）的整体架构，核心提供一个可跨项目复用的通用技能 `setup-ai-workflow`，用于为 **新项目（greenfield）** 与 **已有业务和历史文档的老项目（existing）** 初始化及增量升级 AI 协作工作流。审阅通过后再分步落地实现代码、模板与测试。
 
@@ -118,7 +118,7 @@ ai-workflow-kit/
 3. **提交前与审阅检查命令**：后端、前端或各模块实际执行的编译、单测、lint、构建命令。
 4. **PR 审阅与合并模式（`reviewMode`）**：
    - `multi-account`（原生多账号 Review）：使用原生 GitHub PR Review（`--approve` / `--request-changes`）；
-   - `shared-account`（共用账号评论审阅）：评论正文必须写明审阅者身份、审阅结论与**完整 head SHA**；表情（Reaction）仅用于标记已阅，不代替审批；合并前必须复核当前头提交并使用 `--match-head-commit <受审完整 SHA>`；若目标仓库开启分支保护强制要求原生批准，手册明确说明须由具备权限的其他账号提交 Review；
+   - `shared-account`（共用账号评论审阅）：审阅、回复与合并评论统一使用首行身份标识（`## [<Agent> 审阅]`、`## [<Agent> 回复]`、`## [<Agent> 合并]`），便于按首行筛选未读与配对表情；评论正文必须写明审阅者身份、审阅结论与**完整 head SHA**；表情（Reaction）仅用于标记已阅，不代替审批；合并前必须复核当前头提交并使用 `--match-head-commit <受审完整 SHA>`；若目标仓库开启分支保护强制要求原生批准，手册明确说明须由具备权限的其他账号提交 Review；
    - `none`（单人单端不做 PR 评论往来）：裁剪多端审阅手册与表情规则；
    - 是否启用叠加 PR 手册（启用时在手册中明确：下层合入后改上层 PR 目标分支时，须同时复核比较基线与变更集）。
 5. **worktree 本地配置与交换目录（按需）**：列出需在新 worktree 复用的本地配置文件（如 `application-local.yml`、`.env.local`）；复用前须先对明确列出的路径执行 `git check-ignore` 确认仍被忽略，且保留目标目录里已有的配置不覆盖；是否需要大文件本地交换目录说明。
@@ -211,11 +211,7 @@ ai-workflow-kit/
     "docs/README.md": ["stale", "hype"]
   },
   "secretScanMode": "all",
-  "secretScanSkip": [
-    "scripts/check-docs.mjs",
-    "scripts/check-docs.config.json",
-    "scripts/tests/check-docs.test.mjs"
-  ],
+  "secretScanSkip": [],
   "secretAllowlist": [],
   "extraSecretPatterns": []
 }
@@ -231,11 +227,11 @@ ai-workflow-kit/
 2. **`checkLinksScope`（链接检查范围）**：
    - `"all"`（新项目默认）：检查全仓 Markdown 的相对链接与锚点；
    - `"managed"`（老项目隔离模式默认）：仅检查 `managedRoots` 下的 Markdown 及根入口文件（`AGENTS.md` 等），避免历史文档中的旧断链阻断提交。
-3. **脚本与配置文件定位**：自动读取与 `check-docs.mjs` 同级的 `check-docs.config.json`（无则回退到仓库根 `scripts/check-docs.config.json`）；安装时按目标仓实际 `scriptsDir`（例如 `scripts/ai`）动态生成精确的 `secretScanSkip` 路径，不写死 `scripts/`。
+3. **脚本与配置文件定位**：自动读取与 `check-docs.mjs` 同级的 `check-docs.config.json`（无则回退到仓库根 `scripts/check-docs.config.json`）；安装时按目标仓实际 `scriptsDir`（例如 `scripts/ai`）写入必要配置，**不默认整文件跳过校验脚本、配置和测试文件**（`secretScanSkip` 默认为 `[]`）。
 4. **密钥扫描与误报治理**：
    - 内置规则覆盖私钥头（`BEGIN ... PRIVATE KEY`）、GitHub 令牌（`gh[pousr]_`、`github_pat_`）、`sk-` 长串、AWS Access Key（`AKIA[0-9A-Z]{16}`）、带显式密码的连接串片段及 `ark-` UUID，支持 `extraSecretPatterns` 扩展；
-   - **示例与测试规范**：文档示例一律使用环境变量占位符（如 `${DB_PASSWORD}`），不放逼真密钥样例；单元测试的阳性样本在临时目录动态生成；
-   - **精细误报豁免（`secretAllowlist`）**：每条豁免记录按 `{ "rule": "<规则名>", "path": "<相对路径>", "fingerprint": "<命中指纹 sha256 前 12 位>" }` 精确匹配，取代粗粒度的整文件豁免；
+   - **示例与测试规范**：文档示例一律使用环境变量占位符（如 `${DB_PASSWORD}`），不放逼真密钥样例；单元测试的阳性样本在临时目录动态生成；校验脚本自身通过正则字面量或分段拼接表达规则，不触发自身扫描；
+   - **精细误报豁免（`secretAllowlist`）**：移除针对校验脚本、配置和测试文件的默认整文件豁免；确需豁免的个别误报按实际相对路径与 `{ "rule": "<规则名>", "path": "<相对路径>", "fingerprint": "<命中指纹 sha256 前 12 位>" }` 精确匹配，避免整文件跳过掩盖新增真实泄露；
    - **老项目存量与增量分层（`secretScanMode`）**：新项目默认 `"all"`（全仓命中均阻断）；老项目接入时默认 `"changed"`（或支持 CLI 参数 `--diff-base <ref>`），**仅对本次改动新增的命中阻断（退出码 1），历史存量命中单列报告提示**，避免历史遗留问题卡死日常提交，同时不掩盖存量风险。
 
 ---
@@ -264,12 +260,14 @@ ai-workflow-kit/
 
 1. **脚本单元测试**：
    - `resources/scripts/tests/sync-skills.test.mjs`：覆盖首次同步、增量更新、删除旧托管技能、**同名未托管本地技能记入 `clash` 并保留本地内容不覆盖**、显式接管参数、`--check` 退出码，以及两种根目录布局（① `scripts/ai/` 下存在干扰目录 `scripts/skills/`；② 关联 `git worktree` 中 `.git` 为文件）。
-   - `resources/scripts/tests/check-docs.test.mjs`：覆盖 `managedRoots` 四种配置、`checkLinksScope`（`all` 与 `managed`）、YAML 头/锚点/断链、废弃口径与夸张词豁免、嵌套目录 `scripts/ai/` 下精确 `secretScanSkip`、关联 worktree 根目录定位、临时目录生成的阳性密钥样本、`secretAllowlist` 精细豁免（`rule + path + fingerprint`）、老项目 `secretScanMode: "changed"`（阻断新增、单列存量），以及 `AGENTS.md` 超限提醒。
+   - `resources/scripts/tests/check-docs.test.mjs`：覆盖 `managedRoots` 四种配置、`checkLinksScope`（`all` 与 `managed`）、YAML 头/锚点/断链、废弃口径与夸张词豁免、**默认配置（`secretScanSkip: []`）下位于 `scripts/` 或 `scripts/ai/` 的校验脚本、配置及测试文件出现新增疑似密钥命中仍能阻断提交**、关联 worktree 根目录定位、临时目录生成的阳性密钥样本、`secretAllowlist` 精细豁免（`rule + path + fingerprint`）、老项目 `secretScanMode: "changed"`（阻断新增、单列存量），以及 `AGENTS.md` 超限提醒。
 2. **工具包自检测试（`scripts/tests/kit.test.mjs`）**：
    - **通用防泄露扫描**：使用通用正则扫描全仓文本文件，拦截本地绝对路径（如 `C:\Users\`、`/home/<user>/`、`/Users/<user>/`、Windows 盘符路径）与硬编码密钥片段，不在测试代码里硬编码私人敏感词原文。
    - **上游许可与配套文件完整性**：核对 4 个上游技能目录的 `LICENSE` 均存在且正文与上游固定提交 MIT 原文完全一致；解析每个技能 `SKILL.md` 中的相对链接，验证引用的配套文件（`ADR-FORMAT.md`、`GLOSSARY-FORMAT.md`、`SKILL-MECHANICS.md`）完整存在；同时校验 `setup-ai-workflow` 的 `SKILL.md` 与 `references/*.md` 所有相对链接有效。
    - **三场景端到端仿真**：
-     - **场景 A（老项目 SpringBoot + Vue 隔离模式）**：临时目录构造含 `backend/pom.xml`、`frontend/package.json`、无 YAML 头且带历史断链的 `docs/legacy-api.md`、已有超 8KB `AGENTS.md`、已有 `.agents/skills.json` 与已有同名本地技能的 git 仓库，验证首次接入保留全部本地内容、`.agents/skills.json` 正确合并、`scripts/ai/` 下校验与同步均返回 0、原有 `AGENTS.md` 只发提醒不阻断、新增密钥能阻断且历史存量单列，并模拟一次无修改自动升级与一次本地修改冲突升级；
+     - **场景 A（老项目 SpringBoot + Vue 隔离模式）**：临时目录构造含 `backend/pom.xml`、`frontend/package.json`、无 YAML 头且带历史断链的 `docs/legacy-api.md`、已有超 8KB `AGENTS.md`、已有 `.agents/skills.json` 的 git 仓库：
+       1. **同名技能冲突态**：预置同名本地技能后执行首次接入，断言本地技能内容完整保留、`.agents/skills.json` 正确合并、输出 `clash` 告警且 `sync-skills --check` 返回非零退出码；
+       2. **无冲突 / 解决冲突态**：在无同名冲突或开发者移走 / `--adopt` 显式接管后，`scripts/ai/` 下的 `sync-skills --check` 与 `check-docs` 均返回 0、原有超 8KB `AGENTS.md` 只发提醒不阻断、新增密钥阻断且历史存量单列，并模拟一次无修改自动升级与一次本地修改冲突升级；
      - **场景 B（新项目全量模式）**：临时目录构造空 git 仓库，落地完整 `docs/` 与 `scripts/`，断言缺 YAML 头、断链、未入文档地图均被准确检出，补齐后返回 0；
      - **场景 C（仅选 Codex 单端模式）**：临时目录模拟只选 Codex 且 `reviewMode: "none"` 的安装，断言不生成 `sync-skills.mjs`、`.claude/` 与 `.agents/skills.json`，验收流程跳过未启用组件并返回 0。
 
@@ -287,6 +285,10 @@ ai-workflow-kit/
 
 ## 修订记录
 
+- **2026-12-09 第 3 版**：按 ChatGPT 在 PR #1 的第 2 轮复审意见修订：
+  1. 将场景 A 拆清为「同名技能冲突态」（保留本地内容、输出 `clash` 且 `sync-skills --check` 返回非零）与「无冲突 / 解决冲突态」（完整验收返回 0），消除预期与适配器规则的矛盾；
+  2. 移除默认配置中对校验脚本、配置和测试文件的 3 项整文件 `secretScanSkip` 豁免（默认改为 `[]`），统一按实际路径与 `{ rule, path, fingerprint }` 走 `secretAllowlist`，并在单测补测默认配置下这 3 类文件的新增命中仍能阻断提交；
+  3. 采纳建议：在 `shared-account` 模式中明确审阅/回复/合并评论的首行身份标识约定（`## [<Agent> 审阅]`、`## [<Agent> 回复]`、`## [<Agent> 合并]`）。
 - **2026-12-09 第 2 版**：按 ChatGPT 在 PR #1 的审阅意见修订：
   1. 首次接入保护 `scripts/ai/`、`docs/ai-workflow/` 同名文件，`.agents/skills.json` 改为增量合并，`sync-skills.mjs` 改为同名未托管技能记入 `clash` 并保留本地内容不覆盖；
   2. `managedFiles` 升级为逐文件 `{ baseSha256 }` 基线映射，明确自动更新、冲突展示与人工合并后继续写入新版干净渲染基线的规则；
