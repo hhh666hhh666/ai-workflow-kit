@@ -217,3 +217,50 @@ test('真实路径重叠（Windows junction / symlink）中止同步且绝不删
   assert.equal(runCli(['--adopt', 'alpha'], path.join(dir, 'scripts')), 1);
   assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'do not delete\n');
 });
+
+test('父目录 .claude 为指向仓外的 Windows junction / symlink 时中止同步且不写入仓外目录', () => {
+  const dir = makeTmpDir('sync-parent-junction-');
+  const outsideConfig = makeTmpDir('sync-outside-cfg-');
+  initGitRepo(dir);
+  const src = path.join(dir, 'skills');
+  const claudeDir = path.join(dir, '.claude');
+  const dst = path.join(claudeDir, 'skills');
+  writeFile(src, 'alpha/SKILL.md', '# alpha\n');
+
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  fs.symlinkSync(outsideConfig, claudeDir, linkType);
+
+  assert.throws(() => planSync(src, dst, { root: dir }), /越过项目根目录边界|符号链接/);
+  assert.equal(runCli([], path.join(dir, 'scripts')), 1);
+  assert.ok(!fs.existsSync(path.join(outsideConfig, 'skills')), '不得向仓外目录写入任何技能');
+});
+
+test('纯大小写重命名技能（notes -> Notes）一次同步即可收敛且不丢失副本', () => {
+  const dir = makeTmpDir('sync-case-rename-');
+  initGitRepo(dir);
+  const src = path.join(dir, 'skills');
+  const dst = path.join(dir, '.claude', 'skills');
+  const scriptsDir = path.join(dir, 'scripts');
+  writeFile(src, 'notes/SKILL.md', '# notes v1\n');
+
+  // 首次同步 notes
+  assert.equal(runCli([], scriptsDir), 0);
+  assert.equal(runCli(['--check'], scriptsDir), 0);
+
+  // 仅修改源技能大小写：notes -> Notes（两步重命名保证大小写不敏感文件系统准确落盘）
+  const tmpRename = path.join(src, 'notes_tmp_rename');
+  fs.renameSync(path.join(src, 'notes'), tmpRename);
+  fs.renameSync(tmpRename, path.join(src, 'Notes'));
+
+  // 计划应将 Notes 归入 copy、notes 归入 remove，且 clash 为空
+  const plan = planSync(src, dst, { root: dir });
+  assert.deepEqual(plan.clash, []);
+  assert.deepEqual(plan.copy, ['Notes']);
+  assert.deepEqual(plan.remove, ['notes']);
+
+  // 一次同步后副本完整保留、磁盘真实目录名为 Notes，且 --check 立即返回 0
+  assert.equal(runCli([], scriptsDir), 0);
+  assert.ok(fs.readdirSync(dst).includes('Notes'), '磁盘实际目录名应为 Notes');
+  assert.equal(fs.readFileSync(path.join(dst, 'Notes', 'SKILL.md'), 'utf8'), '# notes v1\n');
+  assert.equal(runCli(['--check'], scriptsDir), 0);
+});

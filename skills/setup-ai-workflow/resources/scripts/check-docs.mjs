@@ -445,12 +445,37 @@ export function checkDocMap(root, files, managedRoots = ['docs'], snapshot = nul
   return errors;
 }
 
-export function loadConfig(root, scriptDir = SCRIPT_DIR, explicitConfig = null) {
-  const candidates = [];
-  if (explicitConfig) candidates.push(path.resolve(explicitConfig));
-  if (scriptDir) candidates.push(path.join(scriptDir, 'check-docs.config.json'));
-  candidates.push(path.join(root, 'scripts', 'check-docs.config.json'));
-  for (const p of candidates) {
+export function loadConfig(root, scriptDir = SCRIPT_DIR, explicitConfig = null, snapshot = null) {
+  if (explicitConfig) {
+    const abs = path.resolve(explicitConfig);
+    if (!fs.existsSync(abs)) throw new Error(`指定的配置文件不存在：${abs}`);
+    return { ...DEFAULT_CONFIG, ...JSON.parse(fs.readFileSync(abs, 'utf8')) };
+  }
+
+  const relCandidates = [];
+  if (scriptDir) {
+    const relFromRoot = path.relative(root, path.join(scriptDir, 'check-docs.config.json')).split(path.sep).join('/');
+    if (relFromRoot && !relFromRoot.startsWith('..') && !path.isAbsolute(relFromRoot)) {
+      relCandidates.push(relFromRoot);
+    }
+  }
+  if (!relCandidates.includes('scripts/check-docs.config.json')) {
+    relCandidates.push('scripts/check-docs.config.json');
+  }
+
+  if (snapshot) {
+    for (const rel of relCandidates) {
+      if (snapshot.exists(rel)) {
+        return { ...DEFAULT_CONFIG, ...JSON.parse(snapshot.readText(rel)) };
+      }
+    }
+    return { ...DEFAULT_CONFIG };
+  }
+
+  const diskCandidates = [];
+  if (scriptDir) diskCandidates.push(path.join(scriptDir, 'check-docs.config.json'));
+  diskCandidates.push(path.join(root, 'scripts', 'check-docs.config.json'));
+  for (const p of diskCandidates) {
     if (fs.existsSync(p)) {
       return { ...DEFAULT_CONFIG, ...JSON.parse(fs.readFileSync(p, 'utf8')) };
     }
@@ -533,7 +558,8 @@ function isAllowlisted(allowlist, ruleName, relPath, fp) {
  * - 仅在 diff --git 后的文件头阶段识别 +++ 目标路径；
  * - 进入 @@ hunk 后严格按 old/new 剩余行数消耗正文，免疫正文中出现 +++ / @@ / diff --git 行。
  */
-export function parseAddedLinesFromDiff(diffText) {
+export function parseAddedLinesFromDiff(diffText, options = {}) {
+  const hasPrefix = options.hasPrefix ?? true;
   const added = new Map();
   let inHeader = false;
   let currentFile = null;
@@ -571,7 +597,7 @@ export function parseAddedLinesFromDiff(diffText) {
         continue;
       }
       const unquoted = unquoteGitPath(rawTarget);
-      currentFile = unquoted.startsWith('b/') ? unquoted.slice(2) : unquoted;
+      currentFile = hasPrefix && unquoted.startsWith('b/') ? unquoted.slice(2) : unquoted;
       if (!added.has(currentFile)) added.set(currentFile, new Set());
       continue;
     }
@@ -625,14 +651,16 @@ export function collectChangedLines(root, diffBase = null) {
   }
 
   const ref = diffBase ?? 'HEAD';
-  const stagedDiff = gitExec(root, ['diff', '--cached', '-U0', '--no-color', '--no-renames', ref, '--']);
-  const stagedAdded = parseAddedLinesFromDiff(stagedDiff);
+  // 显式关闭 diff.mnemonicPrefix / diff.noprefix 并固定 --no-prefix，使 +++ 行直接输出相对仓库根的路径
+  const diffPrefixFlags = ['-c', 'diff.mnemonicPrefix=false', '-c', 'diff.noprefix=false', 'diff', '--no-prefix', '-U0', '--no-color', '--no-renames'];
+  const stagedDiff = gitExec(root, [...diffPrefixFlags, '--cached', ref, '--']);
+  const stagedAdded = parseAddedLinesFromDiff(stagedDiff, { hasPrefix: false });
 
-  let worktreeDiff = gitExec(root, ['diff', '-U0', '--no-color', '--no-renames', ref, '--']);
+  let worktreeDiff = gitExec(root, [...diffPrefixFlags, ref, '--']);
   if (!diffBase && !worktreeDiff && !stagedDiff && untracked.size === 0 && gitHasCommit(root, 'HEAD~1')) {
-    worktreeDiff = gitExec(root, ['diff', '-U0', '--no-color', '--no-renames', 'HEAD~1', 'HEAD', '--']);
+    worktreeDiff = gitExec(root, [...diffPrefixFlags, 'HEAD~1', 'HEAD', '--']);
   }
-  const worktreeAdded = parseAddedLinesFromDiff(worktreeDiff);
+  const worktreeAdded = parseAddedLinesFromDiff(worktreeDiff, { hasPrefix: false });
 
   return {
     hasHead,
@@ -740,10 +768,12 @@ export function scanSecrets(root, config = DEFAULT_CONFIG, options = {}) {
 }
 
 export function run(root, options = {}) {
-  const config = options.config ?? loadConfig(root, options.scriptDir ?? SCRIPT_DIR, options.configPath ?? null);
-  const compiledRoots = compileManagedRoots(config.managedRoots);
   const stagedOnly = options.stagedOnly ?? false;
   const snapshot = stagedOnly ? createStagedSnapshot(root) : createWorktreeSnapshot(root);
+  const config =
+    options.config ??
+    loadConfig(root, options.scriptDir ?? SCRIPT_DIR, options.configPath ?? null, stagedOnly ? snapshot : null);
+  const compiledRoots = compileManagedRoots(config.managedRoots);
   const files = snapshot.listMarkdown();
   const cache = new Map();
   const errors = [];

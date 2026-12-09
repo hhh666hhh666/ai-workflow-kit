@@ -355,3 +355,57 @@ test('暂存区超过 2 MiB 的二进制大对象经预检跳过，不触发全�
   assert.equal(runCli(['--staged'], path.join(root, 'scripts')), 0);
   assert.equal(runCli([], path.join(root, 'scripts')), 0);
 });
+
+test('启用 diff.mnemonicPrefix=true 时，工作区与暂存区新增命中均能准确阻断不误归存量', () => {
+  const root = makeRepo('check-mnemonic-');
+  execFileSync('git', ['config', 'diff.mnemonicPrefix', 'true'], { cwd: root });
+  writeFile(root, 'src/service.txt', 'clean=1\n');
+  execFileSync('git', ['add', '.'], { cwd: root });
+  execFileSync('git', ['commit', '-qm', 'init'], { cwd: root });
+
+  const sStaged = ['ghp', 'A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7R8'].join('_');
+  const sWorktree = ['AKIA', '9876543210FEDCBA'].join('');
+
+  // 暂存区新增命中（diff.mnemonicPrefix=true 默认前缀为 i/）
+  writeFile(root, 'src/service.txt', `clean=1\nstaged=${sStaged}\n`);
+  execFileSync('git', ['add', 'src/service.txt'], { cwd: root });
+  const cfg = { ...DEFAULT_CONFIG, managedRoots: [], secretScanMode: 'changed' };
+  const rStaged = run(root, { config: cfg, stagedOnly: true });
+  assert.equal(rStaged.errors.length, 1);
+  assert.equal(rStaged.legacySecrets.length, 0);
+
+  // 工作区新增命中（diff.mnemonicPrefix=true 默认前缀为 w/）
+  writeFile(root, 'src/service.txt', `clean=1\nwork=${sWorktree}\n`);
+  const rWork = run(root, { config: cfg });
+  assert.ok(rWork.errors.some((e) => e.includes('[aws-access-key]')));
+  assert.ok(rWork.errors.some((e) => e.includes('(staged):') && e.includes('[github-token]')));
+  assert.equal(rWork.legacySecrets.length, 0);
+});
+
+test('--staged 模式从暂存快照加载仓内默认配置；显式 --config 仍读取外部路径', () => {
+  const root = makeRepo('check-staged-cfg-');
+  const oldCfg = { ...DEFAULT_CONFIG, managedRoots: [], secretScanMode: 'changed', extraSecretPatterns: [] };
+  writeFile(root, 'scripts/ai/check-docs.config.json', JSON.stringify(oldCfg, null, 2));
+  writeFile(root, 'src/app.txt', 'clean\n');
+  execFileSync('git', ['add', '.'], { cwd: root });
+  execFileSync('git', ['commit', '-qm', 'baseline'], { cwd: root });
+
+  // 把新规则与违规标记一起暂存，然后把工作区配置恢复回旧版
+  const newCfg = {
+    ...oldCfg,
+    extraSecretPatterns: [{ name: 'staged-rule', pattern: 'STAGED_ONLY_TOKEN_\\d{4}' }],
+  };
+  writeFile(root, 'scripts/ai/check-docs.config.json', JSON.stringify(newCfg, null, 2));
+  writeFile(root, 'src/app.txt', 'clean\nmarker=STAGED_ONLY_TOKEN_1234\n');
+  execFileSync('git', ['add', 'scripts/ai/check-docs.config.json', 'src/app.txt'], { cwd: root });
+  // 工作区配置回退为旧版（不含 staged-rule）
+  writeFile(root, 'scripts/ai/check-docs.config.json', JSON.stringify(oldCfg, null, 2));
+
+  // --staged 必须读取暂存区中的 newCfg 并拦截（返回 1）
+  assert.equal(runCli(['--staged'], path.join(root, 'scripts', 'ai')), 1);
+
+  // 传入显式外部 --config（不含 staged-rule）时，遵循显式外部配置（返回 0）
+  const extCfgPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ext-cfg-')), 'custom.json');
+  fs.writeFileSync(extCfgPath, JSON.stringify(oldCfg));
+  assert.equal(runCli(['--staged', '--config', extCfgPath], path.join(root, 'scripts', 'ai')), 0);
+});

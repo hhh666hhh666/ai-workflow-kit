@@ -75,8 +75,36 @@ export function resolveRealPath(targetPath) {
   }
 }
 
+/** 校验目标目录真实路径位于项目真实根目录内，且项目内的目标父目录链不含符号链接或 junction。 */
+export function assertTargetWithinRoot(root, target) {
+  const realRoot = resolveRealPath(root);
+  const realTarget = resolveRealPath(target);
+  if (realTarget === realRoot || !within(realRoot, realTarget)) {
+    throw new Error(`目标目录真实路径越过项目根目录边界（可能存在父目录符号链接或 junction）：${realTarget} 不在 ${realRoot} 内`);
+  }
+  const absRoot = path.resolve(root);
+  const absTarget = path.resolve(target);
+  if (!within(absRoot, absTarget) || absRoot === absTarget) {
+    throw new Error(`目标目录词法路径越过项目根目录边界：${absTarget} 不在 ${absRoot} 内`);
+  }
+  const relSegments = path.relative(absRoot, absTarget).split(path.sep).filter(Boolean);
+  let cur = absRoot;
+  for (const seg of relSegments) {
+    cur = path.join(cur, seg);
+    try {
+      if (fs.lstatSync(cur).isSymbolicLink()) {
+        throw new Error(`项目内目标目录或其父目录为符号链接或 junction，已中止同步：${cur}`);
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+  }
+  return { realRoot, realTarget };
+}
+
 /** 校验源目录与目标目录在词法路径与真实物理路径（穿透 symlink / junction）上均不重叠。 */
-export function assertPathsDisjoint(source, target) {
+export function assertPathsDisjoint(source, target, root = null) {
+  if (root) assertTargetWithinRoot(root, target);
   const absSource = path.resolve(source);
   const absTarget = path.resolve(target);
   if (within(absSource, absTarget) || within(absTarget, absSource)) {
@@ -231,15 +259,20 @@ function removeDir(dir) {
   }
 }
 
+function pathCompareKey(p) {
+  return process.platform === 'win32' ? p.toLowerCase() : p;
+}
+
 /**
  * 计算同步计划（校验词法与真实物理路径，清单与哈希均用无原型对象 + Object.hasOwn）：
- * - copy：需要新建、更新或显式接管（adopt）的技能；
- * - remove：仓库已移除但仍在清单中托管的旧技能；
+ * - copy：需要新建、更新、大小写重命名或显式接管（adopt）的技能；
+ * - remove：仓库已移除或仅改名大小写前的旧托管技能；
  * - clash：与仓库技能同名、但未登记在清单中的本地技能（保留本地内容，不自动覆盖）；
  * - adopted：本次通过 options.adopt 显式接管的同名本地技能。
  */
 export function planSync(source, target, options = {}) {
-  assertPathsDisjoint(source, target);
+  const root = options.root ?? null;
+  assertPathsDisjoint(source, target, root);
   const adoptList = options.adopt ?? [];
   for (const name of adoptList) resolveSafeSkillPath(target, name, source);
   const adoptSet = new Set(adoptList);
@@ -252,6 +285,16 @@ export function planSync(source, target, options = {}) {
     hashes[n] = hashDir(path.join(source, n));
   }
 
+  // 用实际物理路径索引已托管的现有目录，兼容 Windows 等大小写不敏感文件系统上的纯大小写重命名（如 notes -> Notes）
+  const manifestByRealPath = new Map();
+  for (const oldName of Object.keys(manifest)) {
+    const oldDest = path.resolve(target, oldName);
+    if (fs.existsSync(oldDest)) {
+      manifestByRealPath.set(pathCompareKey(resolveRealPath(oldDest)), oldName);
+    }
+  }
+  const diskNames = fs.existsSync(target) ? new Set(fs.readdirSync(target)) : new Set();
+
   const copy = [];
   const clash = [];
   const adopted = [];
@@ -259,31 +302,39 @@ export function planSync(source, target, options = {}) {
     const dest = resolveSafeSkillPath(target, n, source);
     if (!fs.existsSync(dest)) {
       copy.push(n);
-    } else if (!Object.hasOwn(manifest, n)) {
-      if (adoptSet.has(n)) {
+    } else if (Object.hasOwn(manifest, n)) {
+      if (!diskNames.has(n) || manifest[n] !== hashes[n] || hashDir(dest) !== hashes[n]) {
+        copy.push(n);
+      }
+    } else {
+      const prevManaged = manifestByRealPath.get(pathCompareKey(resolveRealPath(dest)));
+      if (prevManaged) {
+        // 磁盘上的现有目录属于本脚本先前托管的旧大小写名：直接归入 copy（旧名将进 remove，先删后拷一次收敛）
+        copy.push(n);
+      } else if (adoptSet.has(n)) {
         adopted.push(n);
         copy.push(n);
       } else {
         clash.push(n);
       }
-    } else if (manifest[n] !== hashes[n] || hashDir(dest) !== hashes[n]) {
-      copy.push(n);
     }
   }
   const remove = Object.keys(manifest).filter((n) => !Object.hasOwn(hashes, n));
   return { copy, remove, clash, adopted, hashes };
 }
 
-export function applySync(source, target, plan) {
-  // 执行任何写入或删除前再次校验真实物理路径重叠与边界
-  assertPathsDisjoint(source, target);
+export function applySync(source, target, plan, options = {}) {
+  const root = options.root ?? null;
+  // 执行任何写入或删除前再次校验真实物理路径重叠与项目内边界
+  assertPathsDisjoint(source, target, root);
   const manifestPath = resolveSafeManifestPath(target, source);
-  const targetsToRemove = [...plan.copy, ...plan.remove].map((n) => resolveSafeSkillPath(target, n, source));
+  // 先删 remove 再删 copy（保证纯大小写重命名先清除旧名再写入准确大小写的新名）
+  const targetsToRemove = [...plan.remove, ...plan.copy].map((n) => resolveSafeSkillPath(target, n, source));
   const copyPairs = plan.copy.map((n) => [path.join(source, n), resolveSafeSkillPath(target, n, source)]);
 
   fs.mkdirSync(target, { recursive: true });
-  // 创建目录后再复核一次真实路径不重叠
-  assertPathsDisjoint(source, target);
+  // 创建目录后再复核一次真实路径边界与不重叠
+  assertPathsDisjoint(source, target, root);
   for (const dest of targetsToRemove) removeDir(dest);
   for (const [srcDir, destDir] of copyPairs) fs.cpSync(srcDir, destDir, { recursive: true });
 
@@ -313,7 +364,7 @@ export function runCli(argv, startDir = SCRIPT_DIR) {
     const root = findRepoRoot(startDir, args.root);
     const source = path.resolve(root, args.skillsDir);
     const target = path.join(root, '.claude', 'skills');
-    const plan = planSync(source, target, { adopt: args.adopt });
+    const plan = planSync(source, target, { adopt: args.adopt, root });
     const shown = path.relative(root, target).split(path.sep).join('/');
 
     for (const n of plan.adopted) console.warn(`已按 --adopt 显式接管同名本地技能：${shown}/${n}`);
@@ -332,7 +383,7 @@ export function runCli(argv, startDir = SCRIPT_DIR) {
       return 1;
     }
 
-    applySync(source, target, plan);
+    applySync(source, target, plan, { root });
     const managedCount = Object.keys(plan.hashes).length - plan.clash.length;
     console.log(
       `已同步到 ${shown}：更新 ${plan.copy.length} 个，删除 ${plan.remove.length} 个，冲突保留 ${plan.clash.length} 个，已托管 ${managedCount} 个技能`,
