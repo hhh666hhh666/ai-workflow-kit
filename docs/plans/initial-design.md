@@ -6,7 +6,7 @@ updated: 2026-12-09
 
 # `ai-workflow-kit` 与 `setup-ai-workflow` 初始设计方案
 
-> 执笔：Gemini (Google Antigravity)　分支：`docs/initial-design`　状态：待审阅
+> 执笔：Gemini (Google Antigravity)　分支：`docs/initial-design`　状态：第 2 版（已按 ChatGPT 审阅修订，待复审）
 
 本方案定义公开仓库 `ai-workflow-kit`（MIT 协议）的整体架构，核心提供一个可跨项目复用的通用技能 `setup-ai-workflow`，用于为 **新项目（greenfield）** 与 **已有业务和历史文档的老项目（existing）** 初始化及增量升级 AI 协作工作流。审阅通过后再分步落地实现代码、模板与测试。
 
@@ -18,7 +18,7 @@ updated: 2026-12-09
 
 1. **项目形态不同**：新项目可以从零建立完整文档体系；已有业务代码与历史文档的老项目（如 SpringBoot + Vue 等前后端分离项目）不能推翻现有文档结构，也不能全仓强刷换行或格式化规范。
 2. **工具组合不同**：使用者可能只用单一 agent，也可能组合使用 Claude Code、Antigravity (Gemini)、Codex 中的任意两到三个，各自机器环境与职责分工各异。
-3. **演进需求不同**：首次接入之后，模板、脚本与上游基础技能会持续迭代，需要一种不覆盖目标项目专属业务规则的增量升级机制。
+3. **演进需求不同**：首次接入之后，模板、脚本与上游基础技能会持续迭代，需要一种不覆盖目标项目专属业务规则、且能识别本地定制改动的增量升级机制。
 
 因此，本仓库的设计目标为：
 
@@ -43,15 +43,15 @@ ai-workflow-kit/
 │       └── initial-design.md               # 本设计方案（实施完成后归档）
 ├── scripts/
 │   └── tests/
-│       └── kit.test.mjs                    # 脱敏正则扫描、上游许可校验、链接检查、双场景仿真
+│       └── kit.test.mjs                    # 脱敏正则扫描、上游许可与配套文件校验、链接检查、多场景仿真
 └── skills/
     └── setup-ai-workflow/                  # 核心技能目录（供各 agent 全局挂载）
         ├── SKILL.md                        # 主执行流程（约 150 行内，渐进披露）
         ├── references/
         │   ├── existing-repo.md            # 老项目分支：新老文档隔离、格式零破坏、worktree 本地配置
         │   ├── greenfield-repo.md          # 新项目分支：完整文档体系、全量 check-docs、LF 规范
-        │   ├── upgrade.md                  # 增量升级分支：读清单、受管文件更新、严禁覆盖项目规则
-        │   └── agent-adapters.md           # Claude / Antigravity / Codex 任意子集装配规则
+        │   ├── upgrade.md                  # 增量升级分支：逐文件基线比对、冲突展示、严禁覆盖项目规则
+        │   └── agent-adapters.md           # Claude / Antigravity / Codex 任意子集装配与验收规则
         └── resources/
             ├── base-skills/                # 4 个 MIT 上游基础技能（原样保留 + 各自 LICENSE）
             │   ├── README.md               # 目标项目 skills/README.md 模板
@@ -60,7 +60,7 @@ ai-workflow-kit/
             │   ├── grilling/
             │   └── writing-for-agents/
             ├── scripts/
-            │   ├── sync-skills.mjs         # 根目录自适应技能同步脚本
+            │   ├── sync-skills.mjs         # Git 工作树定位的技能同步脚本
             │   ├── check-docs.mjs          # 配置驱动文档与密钥校验脚本
             │   ├── check-docs.config.json  # 通用默认配置
             │   └── tests/
@@ -77,7 +77,7 @@ ai-workflow-kit/
                 ├── GLOSSARY.md             # 单模块术语表模板
                 ├── GLOSSARY-MAP.md         # 多模块术语表地图模板
                 ├── handbook/
-                │   ├── pr-comments.md      # 脱敏版 PR 评论与审阅命令手册（双模式）
+                │   ├── pr-comments.md      # 脱敏版 PR 评论与审阅命令手册（按 reviewMode 裁剪）
                 │   └── stacked-prs.md      # 脱敏版叠加 PR 手册
                 └── doc-templates/
                     ├── review.md           # 通用审阅评论模板
@@ -93,7 +93,7 @@ ai-workflow-kit/
 
 ## 三、核心技能 `setup-ai-workflow` 设计
 
-遵循渐进披露原则：主 `SKILL.md` 只保留跨分支共用步骤、完成标准以及指向 `references/` 的上下文指针，不在主文件中堆砌单一场景细节。
+遵循渐进披露原则：保留 4 个 `references/` 拆分，主 `SKILL.md` 集中放置跨分支共用的分支判定、写入保护与验收标准，不在主文件中堆砌单一场景细节。
 
 ### 1. Frontmatter 与触发机制
 
@@ -106,35 +106,37 @@ ai-workflow-kit/
 
 | 步骤 | 动作 | 完成标准 |
 | :--- | :--- | :--- |
-| 1. 自动侦察 | 探测目标仓是否有代码与历史 `docs/`、构建文件（`pom.xml`/`build.gradle`/`package.json`/`pyproject.toml`/`go.mod`/`Cargo.toml`）、`git remote` 仓库名、默认分支（`main`/`master`）、已有 `.gitignore`/`.editorconfig`/`.gitattributes`、以及是否已存在安装元数据清单 | 列出探测事实清单，确定分支（`upgrade` / `existing` / `greenfield`）；能自动查出的信息不再向开发者重复提问 |
+| 1. 自动侦察 | 探测目标仓是否有代码与历史 `docs/`、构建文件（`pom.xml`/`build.gradle`/`package.json`/`pyproject.toml`/`go.mod`/`Cargo.toml`）、`git remote` 仓库名、默认分支（`main`/`master`）、已有 `.gitignore`/`.editorconfig`/`.gitattributes`、已有 `.agents/skills.json`、`scripts/` 或 `docs/` 下同名冲突文件、以及是否已存在安装元数据清单 | 列出探测事实清单与潜在同名冲突清单，确定分支（`upgrade` / `existing` / `greenfield`）；能自动查出的信息不再向开发者重复提问 |
 | 2. 精简访谈 | 仅询问无法自动推导的 6 项决策（见下表），所有选项均中立呈现 | 每一项均有明确决策，无悬空占位符 |
-| 3. 按分支落地 | 加载对应 `references/*.md` 与 `agent-adapters.md`，按规则生成或增量合并文件，替换全部 `{{...}}` 占位符，写入/更新安装元数据清单 | 目标文件全部落盘，原有 `.gitignore` / 老文档 / 老格式配置未被覆盖破坏 |
-| 4. 验收收尾 | 执行同步脚本、校验脚本（若启用）、占位符与字节数检查、输出人类核对提示 | 所有自动检查退出码为 0，`AGENTS.md` 无残留 `{{...}}` 且不超过配置上限（默认 8KB），`.claude/skills/` 未进入 `git status` |
+| 3. 按分支落地 | 加载对应 `references/*.md` 与 `agent-adapters.md`；**写入前逐个检查同名本地文件**（冲突先提示、保留本地内容，已有 `.agents/skills.json` 保留原配置并增量合并所需条目）；替换全部 `{{...}}` 占位符；按实际 `scriptsDir` 生成精确的校验配置；写入/更新安装元数据清单（含每个托管文件的渲染基线 SHA-256） | 目标文件全部落盘，原有 `.gitignore` / 老文档 / 老格式配置 / 同名本地文件未被静默覆盖 |
+| 4. 验收收尾 | **按启用的组件与适配器执行对应验收**：检查本次生成或修改的文件无残留 `{{...}}` 占位符；按 `agent-adapters.md` 仅执行所选 agent 的专属检查（如仅在启用 Claude Code 时运行同步脚本并核对 `.claude/skills/` 未进 `git status`）；若启用校验脚本则运行并核对退出码（老项目原有 `AGENTS.md` 超 8KB 沿用篇幅提醒、不阻断安装）；输出人类核对提示 | 本次启用的全部自动检查退出码为 0，本次生成/修改的文件无残留占位符且符合对应适配器验收条件 |
 
 **步骤 2 访谈决策清单**（增量升级时仅就新增能力提问）：
 
 1. **参与的 agent 组合与分工**：从 Claude Code / Antigravity / Codex 中勾选实际使用的子集，并说明各端职责（工具分工完全由使用者决定）。
 2. **文档接入策略**：新项目默认完整 `docs/`；老项目默认隔离在 `docs/ai-workflow/`（不改动历史文档）。
 3. **提交前与审阅检查命令**：后端、前端或各模块实际执行的编译、单测、lint、构建命令。
-4. **PR 审阅与合并模式**：
-   - 模式 1（多账号）：使用原生 GitHub PR Review（`--approve` / `--request-changes`）；
-   - 模式 2（共用账号）：通过评论首行身份标识（`## [<Agent> 审阅]`）+ Reaction 表情标记已阅，审阅结论写入评论正文；
-   - 是否启用叠加 PR 手册。
-5. **worktree 本地配置与交换目录（按需）**：被 `.gitignore` 忽略的本地配置（如 `application-local.yml`、`.env.local`）在新 worktree 中的复用方法；是否需要大文件本地交换目录说明。
+4. **PR 审阅与合并模式（`reviewMode`）**：
+   - `multi-account`（原生多账号 Review）：使用原生 GitHub PR Review（`--approve` / `--request-changes`）；
+   - `shared-account`（共用账号评论审阅）：评论正文必须写明审阅者身份、审阅结论与**完整 head SHA**；表情（Reaction）仅用于标记已阅，不代替审批；合并前必须复核当前头提交并使用 `--match-head-commit <受审完整 SHA>`；若目标仓库开启分支保护强制要求原生批准，手册明确说明须由具备权限的其他账号提交 Review；
+   - `none`（单人单端不做 PR 评论往来）：裁剪多端审阅手册与表情规则；
+   - 是否启用叠加 PR 手册（启用时在手册中明确：下层合入后改上层 PR 目标分支时，须同时复核比较基线与变更集）。
+5. **worktree 本地配置与交换目录（按需）**：列出需在新 worktree 复用的本地配置文件（如 `application-local.yml`、`.env.local`）；复用前须先对明确列出的路径执行 `git check-ignore` 确认仍被忽略，且保留目标目录里已有的配置不覆盖；是否需要大文件本地交换目录说明。
 6. **可选组件开关**：是否安装 4 个基础技能、是否启用 `check-docs.mjs` 文档/密钥校验脚本、是否需要 `gate` / `test-task` / `test-result` 模板。
 
 ### 3. 老项目分支（`references/existing-repo.md`）保护红线
 
 面向已有代码和文档的成熟仓库（如 SpringBoot + Vue 前后端分离项目）：
 
+- **同名文件与配置保护**：写入 `scripts/ai/`、`docs/ai-workflow/` 前先逐个检查是否存在同名文件，存在冲突则保留本地文件并交由开发者决定；已有 `.agents/skills.json` 时保留原有字段与条目，仅合并新增的 `skills` 入口；若老项目已有超过 8KB 的 `AGENTS.md`，保留原内容并沿用校验器篇幅提醒，不阻断接入。
 - **文档隔离**：协作手册与模板落入 `docs/ai-workflow/`；若已有 `docs/README.md`，仅追加一条入口链接，不改写原文档体例。
 - **格式零破坏**：不覆盖已有 `.editorconfig`、`.gitattributes`、Prettier / ESLint / Checkstyle 配置；在 `AGENTS.md` 中明文约定不顺手格式化未触及的历史文件。
 - **非 Node 根目录兼容**：根目录无 `package.json` 时，脚本落入 `scripts/ai/`，直接以 `node scripts/ai/...` 调用，不在根目录新建多余的 `package.json`。
-- **老项目易漏规则提示**：引导在 `AGENTS.md` 中写明前后端接口契约唯一来源（如 OpenAPI / 后端 DTO / 现有接口文档）、数据库变更方式（Flyway / Liquibase / SQL 脚本）以及本地未跟踪配置文件的 worktree 复用方式。
+- **老项目易漏规则提示**：引导在 `AGENTS.md` 中写明前后端接口契约唯一来源（如 OpenAPI / 后端 DTO / 现有接口文档）、数据库变更方式（Flyway / Liquibase / SQL 脚本），以及 worktree 复用本地忽略配置前先执行 `git check-ignore` 校验且不覆盖目标目录已有配置。
 
 ### 4. 增量升级机制（`references/upgrade.md`）
 
-首次初始化完成后，在目标仓库写入安装元数据清单（启用 `.agents/` 时放 `.agents/ai-workflow-kit.json`，否则放根目录 `.ai-workflow-kit.json`）：
+首次初始化完成后，在目标仓库写入安装元数据清单（启用 `.agents/` 时放 `.agents/ai-workflow-kit.json`，否则放根目录 `.ai-workflow-kit.json`）。`managedFiles` 按仓库相对路径逐文件记录**上一版本在目标项目中渲染出的干净内容（统一 LF）的 SHA-256 基线**：
 
 ```json
 {
@@ -149,32 +151,40 @@ ai-workflow-kit/
   "skillsDir": "skills",
   "repo": "<owner>/<repo>",
   "defaultBranch": "main",
-  "managedFiles": [
-    "scripts/ai/sync-skills.mjs",
-    "scripts/ai/check-docs.mjs",
-    "docs/ai-workflow/handbook/pr-comments.md",
-    "docs/ai-workflow/handbook/stacked-prs.md"
-  ]
+  "managedFiles": {
+    "scripts/ai/sync-skills.mjs": {
+      "baseSha256": "<sha256-of-rendered-clean-file>"
+    },
+    "scripts/ai/check-docs.mjs": {
+      "baseSha256": "<sha256-of-rendered-clean-file>"
+    },
+    "docs/ai-workflow/handbook/pr-comments.md": {
+      "baseSha256": "<sha256-of-rendered-clean-file>"
+    },
+    "docs/ai-workflow/handbook/stacked-prs.md": {
+      "baseSha256": "<sha256-of-rendered-clean-file>"
+    }
+  }
 }
 ```
 
-升级时的文件保护边界：
+升级时的文件保护边界与基线更新规则：
 
 | 类别 | 涵盖文件 | 升级动作 |
 | :--- | :--- | :--- |
-| 托管脚本与上游技能 | `sync-skills.mjs`、`check-docs.mjs`、`skills/` 下的上游基础技能 | 对比哈希后直接更新并同步副本 |
-| 托管手册与模板 | `managedFiles` 中登记的手册与模板 | 若目标文件无本地自定义修改则直接更新并重新填入 `repo` / `defaultBranch`；若有本地修改则先展示 diff 经开发者确认再合并 |
-| 配置文件 | `check-docs.config.json` | 仅增量补充新版本新增的配置键，保留用户已有的 `managedRoots`、`stalePhrases`、`exempt` 等自定义项 |
+| 托管脚本、手册与模板 | `managedFiles` 中登记的文件 | 计算目标文件当前内容（统一 LF）SHA-256：仅当文件存在且当前 SHA-256 等于 `baseSha256` 时，才自动替换为新版干净渲染内容并更新 `baseSha256`。若当前内容与基线不匹配、文件已删除或缺少基线记录，一律不自动覆盖，先展示差异或提示冲突交由开发者确认；人工合并后**继续以新版干净渲染结果的 SHA-256 写入 `baseSha256`**，确保下一次升级仍识别出保留的本地定制内容 |
+| 上游基础技能 | `skills/` 下的上游基础技能目录 | 逐目录按文件树基线哈希比对：与基线一致时更新；若检测到本地修改则展示 diff 征询确认；启用 Claude Code 时更新后再跑 `sync-skills.mjs` |
+| 配置文件 | `check-docs.config.json` | 仅增量补充新版本新增的配置键，保留用户已有的 `managedRoots`、`stalePhrases`、`exempt`、`secretAllowlist` 等自定义项 |
 | 项目专属文件（严禁覆盖） | `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`CODEX.md`、业务文档、`GLOSSARY*.md`、`docs/adr/*` | **绝不覆盖**；若新版本模板增加了推荐规则，仅在汇报中列出差异摘要供开发者选择性合入 |
 
-### 5. 单/多 agent 裁剪（`references/agent-adapters.md`）
+### 5. 单/多 agent 装配与验收（`references/agent-adapters.md`）
 
-| 选中的 agent | 生成的入口文件 | 技能加载方式 | `AGENTS.md` 裁剪 |
+| 选中的 agent / 模式 | 生成与合并的文件 | 技能加载方式 | 对应验收动作 |
 | :--- | :--- | :--- | :--- |
-| Claude Code | `CLAUDE.md`（首行 `@AGENTS.md`） | 复制 `sync-skills.mjs`，`.gitignore` 忽略 `.claude/skills/` | 保留 `sync-skills` 同步提醒 |
-| Antigravity | `GEMINI.md` | 生成 `.agents/skills.json` 指向 `skills` | 不需要复制副本 |
-| Codex | `CODEX.md` | 按需直读 `skills/<名>/SKILL.md` | `AGENTS.md` 顶部提示新会话先读 `CODEX.md` |
-| 仅 1 个 agent | 只生成对应 1 份入口 + `AGENTS.md` | 同上 | 删去多 agent 分工表、共用账号表情已阅与跨端交换目录段落 |
+| Claude Code | `CLAUDE.md`（首行 `@AGENTS.md`）、`sync-skills.mjs`；`.gitignore` 追加 `.claude/skills/`、`.claude/settings.local.json` | 运行 `sync-skills.mjs` 复制到 `.claude/skills/` | 运行 `sync-skills.mjs` 与 `--check` 退出码为 0，确认 `.claude/skills/` 未进入 `git status` |
+| Antigravity | `GEMINI.md`；新建或**增量合并** `.agents/skills.json`（保留原有条目） | 通过 `.agents/skills.json` 直读 `skills/` | 核对 `.agents/skills.json` JSON 合法且包含 `skills` 路径，原有配置未丢失 |
+| Codex | `CODEX.md`；`AGENTS.md` 顶部提示新会话先读 `CODEX.md` | 按需直读 `skills/<名>/SKILL.md`；手册明确读到上游组合技能 `grill-with-docs` 时连带加载 `skills/grilling/SKILL.md` 与 `skills/domain-modeling/SKILL.md` | 确认 `CODEX.md` 与所引用技能路径均存在，提醒在新会话中验证技能与组合依赖读取 |
+| `reviewMode` 裁剪 | 按 `multi-account` / `shared-account` / `none` 决定手册与模板输出 | 与 agent 组合解耦 | 单 agent 且 `reviewMode: "none"` 时，删去多 agent 分工表、PR 评论表情已阅与跨端交换目录段落；不强制安装未启用组件 |
 
 ---
 
@@ -182,12 +192,13 @@ ai-workflow-kit/
 
 ### 1. `sync-skills.mjs`
 
-- **根目录自适应**：新增 `findRepoRoot(startDir)`，从脚本所在目录向上查找含 `skills/` 或 `.git` 的目录，使脚本无论放在 `scripts/` 还是 `scripts/ai/` 均可零修改直接运行。
-- **安全增量管理**：目标目录内维护 `.repo-skills.json`（记录托管技能名与 SHA-256 哈希，统一换行符与路径分隔符），只更新/删除本脚本托管的技能，不碰开发者手工放入的本地技能；保留 Windows 文件锁与只读属性删除重试机制；提供 `--check` 校验模式（不一致返回退出码 1）。
+- **以 Git 工作树确定根目录**：`findRepoRoot(startDir)` 优先在脚本所在目录调用 `git rev-parse --show-toplevel` 获取工作树根目录，既能正确识别关联 worktree（`.git` 为文件而非目录），也避免被仓库内已有的 `scripts/skills/` 等同名目录误导；仅当目录不在 Git 仓库中时，回退到显式 `--root <路径>` 参数或脚本上级目录。
+- **保护同名未托管本地技能**：目标目录 `.claude/skills/` 内维护 `.repo-skills.json`（记录托管技能名与内容 SHA-256，统一换行符与路径分隔符）。`planSync` 遇到与仓库技能同名、但**未登记在 `.repo-skills.json` 中的本地技能**时，**记入 `clash` 告警并保留本地内容，不列入 `copy` 覆盖**；仅当开发者显式传入接管参数（如 `--adopt <技能名>`）或手动移走本地副本后，才交由本脚本托管。
+- **跨平台可靠性**：保留 Windows 文件锁与只读属性删除重试机制；提供 `--check` 校验模式（存在待更新、待删除或未解决 `clash` 时返回非零退出码）。
 
 ### 2. `check-docs.mjs` 与 `check-docs.config.json`
 
-从固定写死特定子目录升级为完全配置驱动：
+从固定写死特定子目录升级为配置驱动，且根目录定位同样优先采用 `git rev-parse --show-toplevel`：
 
 ```json
 {
@@ -199,11 +210,13 @@ ai-workflow-kit/
   "exempt": {
     "docs/README.md": ["stale", "hype"]
   },
+  "secretScanMode": "all",
   "secretScanSkip": [
     "scripts/check-docs.mjs",
     "scripts/check-docs.config.json",
     "scripts/tests/check-docs.test.mjs"
   ],
+  "secretAllowlist": [],
   "extraSecretPatterns": []
 }
 ```
@@ -218,8 +231,12 @@ ai-workflow-kit/
 2. **`checkLinksScope`（链接检查范围）**：
    - `"all"`（新项目默认）：检查全仓 Markdown 的相对链接与锚点；
    - `"managed"`（老项目隔离模式默认）：仅检查 `managedRoots` 下的 Markdown 及根入口文件（`AGENTS.md` 等），避免历史文档中的旧断链阻断提交。
-3. **配置文件定位**：自动查找与 `check-docs.mjs` 同级的 `check-docs.config.json`（无则回退到仓库根 `scripts/check-docs.config.json`），支持放在 `scripts/ai/` 下零改动运行。
-4. **密钥扫描增强**：内置规则覆盖私钥头（`BEGIN ... PRIVATE KEY`）、GitHub 令牌（`gh[pousr]_`、`github_pat_`）、`sk-` 长串、AWS Access Key（`AKIA[0-9A-Z]{16}`）、带显式密码的数据库连接串片段（如 `jdbc:...password=` / `redis://:...@`）及 `ark-` UUID；同时支持通过 `extraSecretPatterns` 扩展正则。
+3. **脚本与配置文件定位**：自动读取与 `check-docs.mjs` 同级的 `check-docs.config.json`（无则回退到仓库根 `scripts/check-docs.config.json`）；安装时按目标仓实际 `scriptsDir`（例如 `scripts/ai`）动态生成精确的 `secretScanSkip` 路径，不写死 `scripts/`。
+4. **密钥扫描与误报治理**：
+   - 内置规则覆盖私钥头（`BEGIN ... PRIVATE KEY`）、GitHub 令牌（`gh[pousr]_`、`github_pat_`）、`sk-` 长串、AWS Access Key（`AKIA[0-9A-Z]{16}`）、带显式密码的连接串片段及 `ark-` UUID，支持 `extraSecretPatterns` 扩展；
+   - **示例与测试规范**：文档示例一律使用环境变量占位符（如 `${DB_PASSWORD}`），不放逼真密钥样例；单元测试的阳性样本在临时目录动态生成；
+   - **精细误报豁免（`secretAllowlist`）**：每条豁免记录按 `{ "rule": "<规则名>", "path": "<相对路径>", "fingerprint": "<命中指纹 sha256 前 12 位>" }` 精确匹配，取代粗粒度的整文件豁免；
+   - **老项目存量与增量分层（`secretScanMode`）**：新项目默认 `"all"`（全仓命中均阻断）；老项目接入时默认 `"changed"`（或支持 CLI 参数 `--diff-base <ref>`），**仅对本次改动新增的命中阻断（退出码 1），历史存量命中单列报告提示**，避免历史遗留问题卡死日常提交，同时不掩盖存量风险。
 
 ---
 
@@ -227,15 +244,15 @@ ai-workflow-kit/
 
 `skills/setup-ai-workflow/resources/base-skills/` 随仓库打包 4 个上游基础技能：
 
-| 技能 | 用途 | 许可与来源 |
-| :--- | :--- | :--- |
-| `grill-with-docs` | 追问方案并联动记录术语表与 ADR | MIT，`mattpocock/skills`（`6f7f783`） |
-| `grilling` | 逐轮追问方案并附推荐答案 | MIT，`mattpocock/skills`（`6f7f783`） |
-| `domain-modeling` | 维护术语表 `GLOSSARY.md` 与决策记录 `docs/adr/` | MIT，`mattpocock/skills`（`6f7f783`） |
-| `writing-for-agents` | 编写与裁剪技能、`AGENTS.md` 与上下文指针 | MIT，`mattpocock/skills`（`6f7f783`） |
+| 技能 | 用途 | 配套文件 | 许可与来源 |
+| :--- | :--- | :--- | :--- |
+| `grill-with-docs` | 追问方案并联动记录术语表与 ADR | `SKILL.md`、`LICENSE` | MIT，`mattpocock/skills`（`6f7f783`） |
+| `grilling` | 逐轮追问方案并附推荐答案 | `SKILL.md`、`LICENSE` | MIT，`mattpocock/skills`（`6f7f783`） |
+| `domain-modeling` | 维护术语表 `GLOSSARY.md` 与决策记录 `docs/adr/` | `SKILL.md`、`ADR-FORMAT.md`、`GLOSSARY-FORMAT.md`、`LICENSE` | MIT，`mattpocock/skills`（`6f7f783`） |
+| `writing-for-agents` | 编写与裁剪技能、`AGENTS.md` 与上下文指针 | `SKILL.md`、`SKILL-MECHANICS.md`、`LICENSE` | MIT，`mattpocock/skills`（`6f7f783`） |
 
 合规约定：
-- 上游文件原样保留，每个技能目录完整保留各自的 `LICENSE` 文件；
+- 沿用已验证的打包方式：上游固定提交 `6f7f783` 的根 `LICENSE` 随每个可独立安装的技能目录复制一份，原样保留不改写；
 - 仓库根目录 `README.md` 与 `base-skills/README.md` 注明上游仓库地址、提交号与 MIT 版权声明；
 - 项目专属语言与格式约定写在目标仓库的 `AGENTS.md`，不直接篡改上游技能正文。
 
@@ -246,14 +263,15 @@ ai-workflow-kit/
 仓库通过 `npm test`（`node --test`）运行三组自动化测试：
 
 1. **脚本单元测试**：
-   - `resources/scripts/tests/sync-skills.test.mjs`：覆盖首次同步、增量更新、删除旧托管技能、保护本地未托管技能、同名覆盖提示、嵌套子目录 `scripts/ai/` 自动定位根目录、`--check` 退出码。
-   - `resources/scripts/tests/check-docs.test.mjs`：覆盖 `managedRoots` 四种配置（单仓、通配符多模块、老项目隔离子目录、空数组）、`checkLinksScope`（`all` 与 `managed`）、YAML 头/锚点/断链、废弃口径与夸张词豁免、内置及 `extraSecretPatterns` 密钥拦截、`AGENTS.md` 超限提醒。
+   - `resources/scripts/tests/sync-skills.test.mjs`：覆盖首次同步、增量更新、删除旧托管技能、**同名未托管本地技能记入 `clash` 并保留本地内容不覆盖**、显式接管参数、`--check` 退出码，以及两种根目录布局（① `scripts/ai/` 下存在干扰目录 `scripts/skills/`；② 关联 `git worktree` 中 `.git` 为文件）。
+   - `resources/scripts/tests/check-docs.test.mjs`：覆盖 `managedRoots` 四种配置、`checkLinksScope`（`all` 与 `managed`）、YAML 头/锚点/断链、废弃口径与夸张词豁免、嵌套目录 `scripts/ai/` 下精确 `secretScanSkip`、关联 worktree 根目录定位、临时目录生成的阳性密钥样本、`secretAllowlist` 精细豁免（`rule + path + fingerprint`）、老项目 `secretScanMode: "changed"`（阻断新增、单列存量），以及 `AGENTS.md` 超限提醒。
 2. **工具包自检测试（`scripts/tests/kit.test.mjs`）**：
-   - **通用防泄露扫描**：使用通用正则扫描全仓文本文件，拦截本地绝对路径（如 `C:\Users\`、`/home/<user>/`、`/Users/<user>/`、Windows 盘符路径）、硬编码密钥片段，确保公开仓库不带私人环境痕迹（不使用私人词原文硬编码黑名单，避免黑名单本身造成隐私暴露）。
-   - **许可与链接完整性**：断言 4 个上游技能目录均含 `SKILL.md` 与 `LICENSE`；校验 `SKILL.md` 与 `references/*.md` 中所有相对链接目标文件均存在。
-   - **双场景端到端仿真**：
-     - **老项目场景**：临时目录构造含 `backend/pom.xml`、`frontend/package.json` 与无 YAML 头且带历史断链的 `docs/legacy-api.md` 的 git 仓库，按隔离模式落地 `docs/ai-workflow/` 与 `scripts/ai/`，断言 `sync-skills.mjs` 与 `check-docs.mjs` 均返回 0，写入模拟密钥时能准确拦截；
-     - **新项目场景**：临时目录构造空 git 仓库，落地完整 `docs/` 与 `scripts/`，断言缺 YAML 头、断链、未入文档地图均被准确检出，补齐后返回 0。
+   - **通用防泄露扫描**：使用通用正则扫描全仓文本文件，拦截本地绝对路径（如 `C:\Users\`、`/home/<user>/`、`/Users/<user>/`、Windows 盘符路径）与硬编码密钥片段，不在测试代码里硬编码私人敏感词原文。
+   - **上游许可与配套文件完整性**：核对 4 个上游技能目录的 `LICENSE` 均存在且正文与上游固定提交 MIT 原文完全一致；解析每个技能 `SKILL.md` 中的相对链接，验证引用的配套文件（`ADR-FORMAT.md`、`GLOSSARY-FORMAT.md`、`SKILL-MECHANICS.md`）完整存在；同时校验 `setup-ai-workflow` 的 `SKILL.md` 与 `references/*.md` 所有相对链接有效。
+   - **三场景端到端仿真**：
+     - **场景 A（老项目 SpringBoot + Vue 隔离模式）**：临时目录构造含 `backend/pom.xml`、`frontend/package.json`、无 YAML 头且带历史断链的 `docs/legacy-api.md`、已有超 8KB `AGENTS.md`、已有 `.agents/skills.json` 与已有同名本地技能的 git 仓库，验证首次接入保留全部本地内容、`.agents/skills.json` 正确合并、`scripts/ai/` 下校验与同步均返回 0、原有 `AGENTS.md` 只发提醒不阻断、新增密钥能阻断且历史存量单列，并模拟一次无修改自动升级与一次本地修改冲突升级；
+     - **场景 B（新项目全量模式）**：临时目录构造空 git 仓库，落地完整 `docs/` 与 `scripts/`，断言缺 YAML 头、断链、未入文档地图均被准确检出，补齐后返回 0；
+     - **场景 C（仅选 Codex 单端模式）**：临时目录模拟只选 Codex 且 `reviewMode: "none"` 的安装，断言不生成 `sync-skills.mjs`、`.claude/` 与 `.agents/skills.json`，验收流程跳过未启用组件并返回 0。
 
 ---
 
@@ -267,10 +285,14 @@ ai-workflow-kit/
 
 ---
 
-## 八、请审阅方重点把关
+## 修订记录
 
-1. **老项目隔离边界是否够安全**：`managedRoots: ["docs/ai-workflow"]` + `checkLinksScope: "managed"` + 不碰 `.editorconfig`/`.gitattributes` + 脚本放 `scripts/ai/`，是否还有老项目（尤其是 SpringBoot + Vue 或其他多语言单仓）容易踩坑的场景未覆盖？
-2. **增量升级元数据清单设计**：`.agents/ai-workflow-kit.json`（或根目录 `.ai-workflow-kit.json`）的字段与“严禁覆盖文件清单”是否合理，是否需要记录受管文件的初始哈希以判断本地是否修改过？
-3. **`SKILL.md` 的上下文负担**：4 个 `references/` 的拆分粒度是否恰当，是否存在应合并或进一步拆分的分支？
-4. **PR 审阅双模式**：在公开模板中同时兼容「原生多账号 Review」和「共用账号 + 首行标识 + 表情已阅」两种模式，切换与裁剪方式是否足够清晰？
-5. **密钥扫描误报风险**：新增数据库连接串 / 云密钥正则时，如何避免在示例文档或单元测试里误报？
+- **2026-12-09 第 2 版**：按 ChatGPT 在 PR #1 的审阅意见修订：
+  1. 首次接入保护 `scripts/ai/`、`docs/ai-workflow/` 同名文件，`.agents/skills.json` 改为增量合并，`sync-skills.mjs` 改为同名未托管技能记入 `clash` 并保留本地内容不覆盖；
+  2. `managedFiles` 升级为逐文件 `{ baseSha256 }` 基线映射，明确自动更新、冲突展示与人工合并后继续写入新版干净渲染基线的规则；
+  3. 脚本根目录定位改用 `git rev-parse --show-toplevel`，补齐 `scripts/skills/` 干扰目录与关联 worktree（`.git` 文件）用例；
+  4. 验收按启用组件与适配器动态执行，老项目原有超 8KB `AGENTS.md` 沿用提醒不阻断，补充仅选 Codex 单端仿真用例；
+  5. 补齐 `reviewMode` 驱动裁剪、共享账号评论绑定完整 head SHA + `--match-head-commit` 校验、叠加 PR 改 base 复核比较基线及分支保护原生审批说明；
+  6. 安装时按实际 `scriptsDir` 生成精确 `secretScanSkip`，补齐环境变量占位符与临时目录阳性样本约定、精细 `secretAllowlist`（`rule + path + fingerprint`）与老项目 `secretScanMode: "changed"` 增量阻断策略；
+  7. 采纳全部 3 条建议：Codex 读取 `grill-with-docs` 时连带加载依赖技能与新会话验证、自检核对 4 份上游 LICENSE 原文与配套文件、worktree 复用本地配置前执行 `git check-ignore` 且保留目标目录已有配置。
+- **2026-12-09 第 1 版**：初稿提交 PR #1。
