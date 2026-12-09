@@ -6,7 +6,7 @@
  *   node <scriptsDir>/check-docs.mjs
  *   node <scriptsDir>/check-docs.mjs --config <配置文件>
  *   node <scriptsDir>/check-docs.mjs --diff-base <git-ref>   按相对 ref 的新增改动做增量密钥阻断
- *   node <scriptsDir>/check-docs.mjs --staged                仅扫描暂存区内容与暂存改动
+ *   node <scriptsDir>/check-docs.mjs --staged                从同一暂存快照检查 Markdown、链接与密钥
  *   node <scriptsDir>/check-docs.mjs --root <仓库根目录>
  */
 import { execFileSync } from 'node:child_process';
@@ -16,6 +16,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+export const MAX_SCAN_BYTES = 2 * 1024 * 1024;
 export const TYPES = ['spec', 'plan', 'record', 'snapshot', 'guide'];
 export const STATUSES = ['draft', 'active', 'archived'];
 const ENTRY_FILES = new Set(['README.md', 'AGENTS.md', 'CLAUDE.md', 'GEMINI.md', 'CODEX.md']);
@@ -54,9 +55,10 @@ function gitExec(root, args, options = {}) {
   try {
     return execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
       cwd: root,
+      input: options.input,
       encoding: options.buffer ? undefined : 'utf8',
       maxBuffer: 64 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [options.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
   } catch (err) {
     const stderr = (err.stderr ? err.stderr.toString('utf8') : err.message).trim();
@@ -106,6 +108,114 @@ export function unquoteGitPath(raw) {
     else bytes.push(...Buffer.from(next, 'utf8'));
   }
   return Buffer.from(bytes).toString('utf8');
+}
+
+/** 读取暂存索引条目映射：Map<relPath, { mode, oid }>。 */
+function readIndexMap(root) {
+  const out = gitExec(root, ['ls-files', '--stage', '-z']);
+  const map = new Map();
+  for (const entry of out.split('\0')) {
+    if (!entry) continue;
+    const tab = entry.indexOf('\t');
+    if (tab < 0) continue;
+    const meta = entry.slice(0, tab).split(' ');
+    const rel = entry.slice(tab + 1);
+    const mode = meta[0];
+    const oid = meta[1];
+    const stage = Number(meta[2] ?? 0);
+    if (!map.has(rel) || stage === 0) map.set(rel, { mode, oid });
+  }
+  return map;
+}
+
+/** 批量查询一组 Git 对象 ID 的类型与字节大小（避免先拉取超大二进制对象）。 */
+function batchInspectOids(root, oids) {
+  const unique = [...new Set(oids.filter(Boolean))];
+  const info = new Map();
+  if (!unique.length) return info;
+  const input = `${unique.join('\n')}\n`;
+  const out = gitExec(root, ['cat-file', '--batch-check=%(objecttype) %(objectsize)'], { input });
+  const lines = out.split(/\r?\n/);
+  unique.forEach((oid, idx) => {
+    const line = (lines[idx] ?? '').trim();
+    if (!line || line.endsWith('missing')) return;
+    const [type, sizeStr] = line.split(' ');
+    const size = Number(sizeStr);
+    if (type && Number.isFinite(size)) info.set(oid, { type, size });
+  });
+  return info;
+}
+
+function createWorktreeSnapshot(root) {
+  return {
+    listMarkdown() {
+      return listMarkdown(root);
+    },
+    exists(rel) {
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+      return fs.existsSync(path.join(root, rel));
+    },
+    readText(rel) {
+      return readText(path.join(root, rel));
+    },
+    byteSize(rel) {
+      const p = path.join(root, rel);
+      return fs.existsSync(p) ? fs.statSync(p).size : null;
+    },
+  };
+}
+
+/** 暂存快照访问器：Markdown 列表、内容、链接目标存在性、锚点、文档地图与 AGENTS.md 大小均基于同一暂存索引。 */
+function createStagedSnapshot(root) {
+  const indexMap = readIndexMap(root);
+  const dirs = new Set();
+  for (const rel of indexMap.keys()) {
+    let d = path.posix.dirname(rel);
+    while (d && d !== '.') {
+      dirs.add(d);
+      d = path.posix.dirname(d);
+    }
+  }
+  const textCache = new Map();
+  const sizeCache = new Map();
+
+  function loadBlobBuffer(rel) {
+    const item = indexMap.get(rel);
+    if (!item || item.mode === '160000') return null; // 跳过子模块 gitlink
+    const buf = gitExec(root, ['cat-file', 'blob', item.oid], { buffer: true });
+    sizeCache.set(rel, buf.length);
+    return buf;
+  }
+
+  return {
+    indexMap,
+    listMarkdown() {
+      return [...indexMap.keys()].filter((rel) => rel.endsWith('.md')).sort();
+    },
+    exists(rel) {
+      const clean = rel.replace(/\/+$/, '');
+      if (!clean || clean === '.') return true;
+      if (clean.startsWith('..') || path.isAbsolute(clean)) return false;
+      return indexMap.has(clean) || dirs.has(clean);
+    },
+    readText(rel) {
+      if (textCache.has(rel)) return textCache.get(rel);
+      const buf = loadBlobBuffer(rel);
+      if (!buf) return '';
+      const text = buf.toString('utf8').replace(/^\uFEFF/, '');
+      textCache.set(rel, text);
+      return text;
+    },
+    byteSize(rel) {
+      if (sizeCache.has(rel)) return sizeCache.get(rel);
+      const item = indexMap.get(rel);
+      if (!item || item.mode === '160000') return null;
+      const meta = batchInspectOids(root, [item.oid]).get(item.oid);
+      if (!meta || meta.type !== 'blob') return null;
+      sizeCache.set(rel, meta.size);
+      return meta.size;
+    },
+  };
 }
 
 /** 仓库里的 Markdown（已跟踪 + 未被忽略的新文件），路径统一用 /。 */
@@ -191,11 +301,6 @@ function escapeRegex(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/**
- * 将 managedRoots 配置条目编译为匹配器：
- * - 精确路径（如 "docs"、"docs/ai-workflow"）：顶层地图为 "<root>/README.md"；
- * - 单级通配路径（如 "packages/<star>/docs"）：顶层地图为模块根 "packages/<name>/README.md"。
- */
 export function compileManagedRoots(managedRoots = ['docs']) {
   return managedRoots
     .map((raw) => raw.replace(/^\/+|\/+$/g, ''))
@@ -260,7 +365,16 @@ export function shouldCheckLinks(rel, config, compiledRoots) {
   return matchManaged(rel, compiledRoots) !== null;
 }
 
-export function checkFile(root, rel, text, cache, config = DEFAULT_CONFIG, compiledRoots = compileManagedRoots(config.managedRoots)) {
+export function checkFile(
+  root,
+  rel,
+  text,
+  cache,
+  config = DEFAULT_CONFIG,
+  compiledRoots = compileManagedRoots(config.managedRoots),
+  snapshot = null,
+) {
+  const snap = snapshot ?? createWorktreeSnapshot(root);
   const errors = [];
   const name = path.posix.basename(rel);
   const fm = frontMatter(text);
@@ -286,14 +400,16 @@ export function checkFile(root, rel, text, cache, config = DEFAULT_CONFIG, compi
       if (isExternal(target)) continue;
       const [rawPath, anchor] = target.split('#');
       const decoded = safeDecode(rawPath);
-      const abs = decoded ? path.resolve(root, path.posix.dirname(rel), decoded) : path.join(root, rel);
-      if (!fs.existsSync(abs)) {
+      const targetRel = decoded ? path.posix.normalize(path.posix.join(path.posix.dirname(rel), decoded)) : rel;
+      if (!snap.exists(targetRel)) {
         errors.push(`${rel}:${line}: 链接目标不存在：${target}`);
         continue;
       }
-      if (anchor && abs.endsWith('.md')) {
-        if (!cache.has(abs)) cache.set(abs, headingSlugs(readText(abs)));
-        if (!cache.get(abs).has(safeDecode(anchor).toLowerCase())) errors.push(`${rel}:${line}: 锚点不存在：${target}`);
+      if (anchor && targetRel.endsWith('.md')) {
+        if (!cache.has(targetRel)) cache.set(targetRel, headingSlugs(snap.readText(targetRel)));
+        if (!cache.get(targetRel).has(safeDecode(anchor).toLowerCase())) {
+          errors.push(`${rel}:${line}: 锚点不存在：${target}`);
+        }
       }
     }
   }
@@ -301,15 +417,15 @@ export function checkFile(root, rel, text, cache, config = DEFAULT_CONFIG, compi
 }
 
 /** 每个受管文档都必须被某一级文档地图收录。 */
-export function checkDocMap(root, files, managedRoots = ['docs']) {
+export function checkDocMap(root, files, managedRoots = ['docs'], snapshot = null) {
+  const snap = snapshot ?? createWorktreeSnapshot(root);
   const errors = [];
   const listed = new Map();
   const linksOf = (index) => {
     if (!listed.has(index)) {
       const set = new Set();
-      const indexPath = path.join(root, index);
-      if (fs.existsSync(indexPath)) {
-        for (const { target } of links(readText(indexPath))) {
+      if (snap.exists(index)) {
+        for (const { target } of links(snap.readText(index))) {
           if (isExternal(target)) continue;
           const p = safeDecode(target.split('#')[0]);
           if (p) set.add(path.posix.normalize(path.posix.join(path.posix.dirname(index), p)));
@@ -385,7 +501,7 @@ export function secretFingerprint(matchText) {
   return createHash('sha256').update(matchText).digest('hex').slice(0, 12);
 }
 
-/** 统一编译为带 g（去 y）的正则，便于独立枚举单行全部匹配且每行重置 lastIndex。 */
+/** 统一编译为带 g（去 y）的正则，供 String.prototype.matchAll 按 Unicode 正确推进迭代。 */
 function toGlobalRegex(source, rawFlags = '') {
   const cleaned = [...new Set(`${rawFlags.replace(/y/g, '')}g`)].join('');
   return new RegExp(source, cleaned);
@@ -413,14 +529,42 @@ function isAllowlisted(allowlist, ruleName, relPath, fp) {
 }
 
 /**
- * 解析 unified=0 git diff 输出，返回 Map<relPath, Set<lineNumber>> 表示新增行集合。
- * 正确处理未加引号与 C-style 引号包裹的中文、空格及特殊字符路径。
+ * 按标准 unified diff 状态机解析新增行，返回 Map<relPath, Set<lineNumber>>：
+ * - 仅在 diff --git 后的文件头阶段识别 +++ 目标路径；
+ * - 进入 @@ hunk 后严格按 old/new 剩余行数消耗正文，免疫正文中出现 +++ / @@ / diff --git 行。
  */
 export function parseAddedLinesFromDiff(diffText) {
   const added = new Map();
+  let inHeader = false;
   let currentFile = null;
+  let oldRem = 0;
+  let newRem = 0;
+
   for (const line of diffText.split(/\r?\n/)) {
-    if (line.startsWith('+++ ')) {
+    if (oldRem > 0 || newRem > 0) {
+      if (line.startsWith(' ')) {
+        oldRem--;
+        newRem--;
+      } else if (line.startsWith('-')) {
+        oldRem--;
+      } else if (line.startsWith('+')) {
+        newRem--;
+      } else if (line.startsWith('\\')) {
+        // "\ No newline at end of file" 不计入行数
+      } else {
+        oldRem = 0;
+        newRem = 0;
+      }
+      continue;
+    }
+
+    if (line.startsWith('diff --git ')) {
+      inHeader = true;
+      currentFile = null;
+      continue;
+    }
+
+    if (inHeader && line.startsWith('+++ ')) {
       const rawTarget = line.slice(4);
       if (rawTarget.trim() === '/dev/null') {
         currentFile = null;
@@ -431,20 +575,27 @@ export function parseAddedLinesFromDiff(diffText) {
       if (!added.has(currentFile)) added.set(currentFile, new Set());
       continue;
     }
-    if (currentFile && line.startsWith('@@ ')) {
-      const m = /\+(\d+)(?:,(\d+))?/.exec(line);
-      if (!m) continue;
-      const start = Number(m[1]);
-      const count = m[2] === undefined ? 1 : Number(m[2]);
-      const set = added.get(currentFile);
-      for (let ln = start; ln < start + count; ln++) set.add(ln);
+
+    const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (hunk) {
+      inHeader = false;
+      oldRem = hunk[2] === undefined ? 1 : Number(hunk[2]);
+      const newStart = Number(hunk[3]);
+      newRem = hunk[4] === undefined ? 1 : Number(hunk[4]);
+      if (currentFile && newRem > 0) {
+        const set = added.get(currentFile);
+        for (let ln = newStart; ln < newStart + newRem; ln++) set.add(ln);
+      }
     }
   }
   return added;
 }
 
-/** 列出当前暂存区中有新增或修改（ACMR）的文件相对路径。 */
-function listStagedFiles(root, hasHead, diffBase = null) {
+/** 列出当前暂存区中有新增或修改（ACMR）的文件相对路径；stagedOnly 且 all 模式返回全部暂存文件。 */
+function listStagedFiles(root, hasHead, diffBase = null, includeAllCached = false) {
+  if (includeAllCached) {
+    return gitExec(root, ['ls-files', '--cached', '-z']).split('\0').filter(Boolean);
+  }
   const args = diffBase
     ? ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR', '--no-renames', diffBase, '--']
     : hasHead
@@ -493,19 +644,14 @@ export function collectChangedLines(root, diffBase = null) {
   };
 }
 
-function scanBufferLines(rel, buf, rules, allowlist, isNewLineFn, mode, sourceTag, seenKeys, blocking, legacy) {
-  if (buf.length > 2 * 1024 * 1024 || buf.includes(0)) return;
+function scanBufferLines(rel, buf, rules, allowlist, isNewLineFn, mode, sourceTag, seenKeys, blocking, legacy, maxBytes) {
+  if (buf.length > maxBytes || buf.includes(0)) return;
   const lines = buf.toString('utf8').split('\n');
   lines.forEach((line, i) => {
     const lineNo = i + 1;
     for (const rule of rules) {
-      rule.pattern.lastIndex = 0;
-      let m;
-      while ((m = rule.pattern.exec(line)) !== null) {
-        if (m[0].length === 0) {
-          rule.pattern.lastIndex++;
-          continue;
-        }
+      // 使用原生 String.prototype.matchAll：自动按 Unicode code point 推进零宽匹配，免疫代理对死循环
+      for (const m of line.matchAll(rule.pattern)) {
         const fp = secretFingerprint(m[0]);
         if (isAllowlisted(allowlist, rule.name, rel, fp)) continue;
         const isBlocking = mode === 'all' || isNewLineFn(lineNo);
@@ -523,11 +669,12 @@ function scanBufferLines(rel, buf, rules, allowlist, isNewLineFn, mode, sourceTa
 
 /**
  * 扫描仓库暂存区与工作区文本文件：
- * - 先扫描暂存区（git show :<rel>），防止密钥仅在暂存区而工作区已清空时漏检；
+ * - 读取暂存对象前先通过 git cat-file --batch-check 校验类型与大小，跳过非 blob 或超过 maxScanBytes 的对象；
  * - 除 options.stagedOnly 为 true 外，再扫描工作区已跟踪及未跟踪文件；
  * - 返回 { blocking: string[], legacy: string[] }。
  */
 export function scanSecrets(root, config = DEFAULT_CONFIG, options = {}) {
+  const maxBytes = options.maxScanBytes ?? MAX_SCAN_BYTES;
   const skip = config.secretScanSkip ?? [];
   const allowlist = config.secretAllowlist ?? [];
   const rules = compileRules(config.extraSecretPatterns);
@@ -542,14 +689,27 @@ export function scanSecrets(root, config = DEFAULT_CONFIG, options = {}) {
   const legacy = [];
   const seenKeys = new Set();
 
-  // 1. 扫描暂存区中有新增/修改的文件内容（或 --staged 时全部暂存文件）
-  const stagedFiles = listStagedFiles(root, hasHead, options.diffBase ?? null);
+  // 1. 扫描暂存区对象：先批量查类型与字节大小，过滤超限对象后再读取内容
+  const indexMap = options.indexMap ?? readIndexMap(root);
+  const includeAllCached = Boolean(options.stagedOnly && mode === 'all');
+  const stagedFiles = listStagedFiles(root, hasHead, options.diffBase ?? null, includeAllCached).filter(
+    (rel) => rel && !skip.includes(rel),
+  );
+  const oidsToCheck = stagedFiles
+    .map((rel) => indexMap.get(rel))
+    .filter((item) => item && item.mode !== '160000')
+    .map((item) => item.oid);
+  const oidInfo = batchInspectOids(root, oidsToCheck);
+
   for (const rel of stagedFiles) {
-    if (!rel || skip.includes(rel)) continue;
-    const buf = gitExec(root, ['show', `:${rel}`], { buffer: true });
+    const item = indexMap.get(rel);
+    if (!item || item.mode === '160000') continue;
+    const meta = oidInfo.get(item.oid);
+    if (!meta || meta.type !== 'blob' || meta.size > maxBytes) continue;
+    const buf = gitExec(root, ['cat-file', 'blob', item.oid], { buffer: true });
     const isNewStaged = (lineNo) =>
       changed.treatAllStagedAsNew || (changed.stagedAdded.get(rel)?.has(lineNo) ?? false);
-    scanBufferLines(rel, buf, rules, allowlist, isNewStaged, mode, 'staged', seenKeys, blocking, legacy);
+    scanBufferLines(rel, buf, rules, allowlist, isNewStaged, mode, 'staged', seenKeys, blocking, legacy, maxBytes);
   }
 
   if (options.stagedOnly) {
@@ -567,13 +727,13 @@ export function scanSecrets(root, config = DEFAULT_CONFIG, options = {}) {
     } catch {
       continue;
     }
-    if (!st.isFile() || st.size > 2 * 1024 * 1024) continue;
+    if (!st.isFile() || st.size > maxBytes) continue;
     const buf = fs.readFileSync(abs);
     const isNewWorktree = (lineNo) =>
       changed.treatAllWorktreeAsNew ||
       changed.untracked.has(rel) ||
       (changed.worktreeAdded.get(rel)?.has(lineNo) ?? false);
-    scanBufferLines(rel, buf, rules, allowlist, isNewWorktree, mode, '', seenKeys, blocking, legacy);
+    scanBufferLines(rel, buf, rules, allowlist, isNewWorktree, mode, '', seenKeys, blocking, legacy, maxBytes);
   }
 
   return { blocking, legacy };
@@ -582,14 +742,16 @@ export function scanSecrets(root, config = DEFAULT_CONFIG, options = {}) {
 export function run(root, options = {}) {
   const config = options.config ?? loadConfig(root, options.scriptDir ?? SCRIPT_DIR, options.configPath ?? null);
   const compiledRoots = compileManagedRoots(config.managedRoots);
-  const files = listMarkdown(root);
+  const stagedOnly = options.stagedOnly ?? false;
+  const snapshot = stagedOnly ? createStagedSnapshot(root) : createWorktreeSnapshot(root);
+  const files = snapshot.listMarkdown();
   const cache = new Map();
   const errors = [];
   const warnings = [];
 
   for (const rel of files) {
-    const text = readText(path.join(root, rel));
-    errors.push(...checkFile(root, rel, text, cache, config, compiledRoots));
+    const text = snapshot.readText(rel);
+    errors.push(...checkFile(root, rel, text, cache, config, compiledRoots, snapshot));
     const managed = matchManaged(rel, compiledRoots) !== null || (!rel.includes('/') && ENTRY_FILES.has(rel));
     if (!managed || isHistorical(text)) continue;
     const exempt = config.exempt?.[rel] ?? [];
@@ -605,21 +767,20 @@ export function run(root, options = {}) {
     }
   }
 
-  errors.push(...checkDocMap(root, files, config.managedRoots));
+  errors.push(...checkDocMap(root, files, config.managedRoots, snapshot));
 
   const secrets = scanSecrets(root, config, {
     diffBase: options.diffBase ?? null,
-    stagedOnly: options.stagedOnly ?? false,
+    stagedOnly,
+    maxScanBytes: options.maxScanBytes,
+    indexMap: stagedOnly ? snapshot.indexMap : undefined,
   });
   errors.push(...secrets.blocking);
   for (const leg of secrets.legacy) warnings.push(`历史存量 ${leg}`);
 
-  const agents = path.join(root, 'AGENTS.md');
-  if (fs.existsSync(agents)) {
-    const bytes = fs.statSync(agents).size;
-    if (bytes > config.agentsMaxBytes) {
-      warnings.push(`AGENTS.md: ${bytes} 字节，超过 ${config.agentsMaxBytes}；细节移到按需读取的文档`);
-    }
+  const agentsBytes = snapshot.byteSize('AGENTS.md');
+  if (agentsBytes !== null && agentsBytes > config.agentsMaxBytes) {
+    warnings.push(`AGENTS.md: ${agentsBytes} 字节，超过 ${config.agentsMaxBytes}；细节移到按需读取的文档`);
   }
   return { files: files.length, errors, warnings, legacySecrets: secrets.legacy };
 }

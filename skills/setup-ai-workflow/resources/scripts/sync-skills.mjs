@@ -9,10 +9,10 @@
  *   node <scriptsDir>/sync-skills.mjs --adopt <技能名>   显式接管同名本地技能（可多次指定）
  *   node <scriptsDir>/sync-skills.mjs --root <目录>      非 Git 目录下显式指定仓库根目录
  *
- * 目标目录内的 .repo-skills.json 记录本脚本托管的技能及内容 SHA-256：
- * - 仅更新、删除已托管的合法单层技能目录；
- * - 遇到同名但未登记在 .repo-skills.json 中的本地技能时，记入 clash 并保留本地内容不覆盖；
- * - 发现清单损坏、格式非法或路径越界时中止同步并报错。
+ * 安全约束：
+ * - 在计划与执行前均校验源目录、目标目录、清单文件与子技能目录的真实物理路径（realpath），
+ *   遇到符号链接 / Windows junction 导致的源与目标重叠或越界时立即中止，绝不删除源技能或目标外文件；
+ * - 遇到同名但未登记在 .repo-skills.json 中的本地技能时，记入 clash 并保留本地内容不覆盖。
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -49,8 +49,49 @@ export function isSafeSkillName(name) {
   return true;
 }
 
-/** 校验目标技能路径严格落在 target 直接子目录内，防止清单篡改导致越界写入或递归删除。 */
-export function resolveSafeSkillPath(target, name) {
+/** b 等于 a 或在 a 里面。不同盘符时 path.relative 返回绝对路径，视为不在里面。 */
+export function within(a, b, p = path) {
+  const normA = p === path && process.platform === 'win32' ? a.toLowerCase() : a;
+  const normB = p === path && process.platform === 'win32' ? b.toLowerCase() : b;
+  const rel = p.relative(normA, normB);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel));
+}
+
+/** 解析路径的真实物理位置：若路径末端尚不存在，沿父级找到最近存在的祖先做 realpathSync 后再拼回。 */
+export function resolveRealPath(targetPath) {
+  let cur = path.resolve(targetPath);
+  const tail = [];
+  for (;;) {
+    try {
+      const real = fs.realpathSync(cur);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch (err) {
+      if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(targetPath);
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/** 校验源目录与目标目录在词法路径与真实物理路径（穿透 symlink / junction）上均不重叠。 */
+export function assertPathsDisjoint(source, target) {
+  const absSource = path.resolve(source);
+  const absTarget = path.resolve(target);
+  if (within(absSource, absTarget) || within(absTarget, absSource)) {
+    throw new Error(`目标目录与源目录重叠：${absTarget} <-> ${absSource}`);
+  }
+  const realSource = resolveRealPath(absSource);
+  const realTarget = resolveRealPath(absTarget);
+  if (within(realSource, realTarget) || within(realTarget, realSource)) {
+    throw new Error(`目标目录与源目录真实路径重叠（可能存在符号链接或 junction）：${realTarget} <-> ${realSource}`);
+  }
+  return { absSource, absTarget, realSource, realTarget };
+}
+
+/** 校验目标技能路径在词法与真实物理边界上均严格位于 target 直接子目录内，且不指向外部或源目录。 */
+export function resolveSafeSkillPath(target, name, source = null) {
   if (!isSafeSkillName(name)) {
     throw new Error(`非法技能名（仅允许单层目录名）：${JSON.stringify(name)}`);
   }
@@ -59,7 +100,51 @@ export function resolveSafeSkillPath(target, name) {
   if (dest === base || !within(base, dest) || path.dirname(dest) !== base) {
     throw new Error(`技能目标路径越界：${name} -> ${dest}`);
   }
+  const realBase = resolveRealPath(base);
+  const realDest = resolveRealPath(dest);
+  if (realDest === realBase || !within(realBase, realDest) || path.dirname(realDest) !== realBase) {
+    throw new Error(`技能真实路径越过目标目录边界：${name} -> ${realDest}`);
+  }
+  if (source) {
+    const realSource = resolveRealPath(source);
+    if (within(realSource, realDest) || within(realDest, realSource)) {
+      throw new Error(`技能目标真实路径与源目录重叠：${name} -> ${realDest}`);
+    }
+  }
+  try {
+    if (fs.lstatSync(dest).isSymbolicLink()) {
+      throw new Error(`目标技能路径为符号链接或 junction，已中止同步：${dest}`);
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
   return dest;
+}
+
+/** 校验清单文件路径严格位于目标目录内且本身不是符号链接。 */
+function resolveSafeManifestPath(target, source = null) {
+  const manifestPath = path.resolve(target, MANIFEST);
+  const realTarget = resolveRealPath(target);
+  try {
+    const st = fs.lstatSync(manifestPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`清单文件 ${MANIFEST} 为符号链接，已中止同步：${manifestPath}`);
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    return manifestPath;
+  }
+  const realManifest = resolveRealPath(manifestPath);
+  if (path.dirname(realManifest) !== realTarget) {
+    throw new Error(`清单文件真实路径越过目标目录边界：${realManifest}`);
+  }
+  if (source) {
+    const realSource = resolveRealPath(source);
+    if (within(realSource, realManifest)) {
+      throw new Error(`清单文件真实路径落入源目录内：${realManifest}`);
+    }
+  }
+  return manifestPath;
 }
 
 /** 源目录下含 SKILL.md 的子目录；按小写查重（兼容大小写不敏感文件系统）。 */
@@ -104,10 +189,10 @@ export function hashDir(dir) {
 /**
  * 严格读取并验证 .repo-skills.json 清单：
  * - 文件不存在时返回空无原型字典（Object.create(null)）；
- * - JSON 损坏、结构非法、包含不安全技能名或越界路径时抛出明确错误并中止同步。
+ * - JSON 损坏、结构非法、清单为符号链接、包含不安全技能名或越界路径时抛出明确错误并中止同步。
  */
-export function readManifest(target) {
-  const manifestPath = path.join(target, MANIFEST);
+export function readManifest(target, source = null) {
+  const manifestPath = resolveSafeManifestPath(target, source);
   if (!fs.existsSync(manifestPath)) return Object.create(null);
 
   let parsed;
@@ -126,7 +211,7 @@ export function readManifest(target) {
 
   const clean = Object.create(null);
   for (const [name, hash] of Object.entries(rawSkills)) {
-    resolveSafeSkillPath(target, name);
+    resolveSafeSkillPath(target, name, source);
     if (typeof hash !== 'string' || !hash.length) {
       throw new Error(`清单 ${MANIFEST} 记录无效：技能 ${JSON.stringify(name)} 缺少合法哈希`);
     }
@@ -146,30 +231,24 @@ function removeDir(dir) {
   }
 }
 
-/** b 等于 a 或在 a 里面。不同盘符时 path.relative 返回绝对路径，视为不在里面。 */
-export function within(a, b, p = path) {
-  const rel = p.relative(a, b);
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel));
-}
-
 /**
- * 计算同步计划（清单与哈希映射均使用无原型对象 + Object.hasOwn，避免 constructor 等原型键误判）：
+ * 计算同步计划（校验词法与真实物理路径，清单与哈希均用无原型对象 + Object.hasOwn）：
  * - copy：需要新建、更新或显式接管（adopt）的技能；
  * - remove：仓库已移除但仍在清单中托管的旧技能；
  * - clash：与仓库技能同名、但未登记在清单中的本地技能（保留本地内容，不自动覆盖）；
  * - adopted：本次通过 options.adopt 显式接管的同名本地技能。
  */
 export function planSync(source, target, options = {}) {
-  if (within(source, target) || within(target, source)) throw new Error(`目标目录与源目录重叠：${target}`);
+  assertPathsDisjoint(source, target);
   const adoptList = options.adopt ?? [];
-  for (const name of adoptList) resolveSafeSkillPath(target, name);
+  for (const name of adoptList) resolveSafeSkillPath(target, name, source);
   const adoptSet = new Set(adoptList);
 
-  const manifest = readManifest(target);
+  const manifest = readManifest(target, source);
   const skills = listSkills(source);
   const hashes = Object.create(null);
   for (const n of skills) {
-    resolveSafeSkillPath(target, n);
+    resolveSafeSkillPath(target, n, source);
     hashes[n] = hashDir(path.join(source, n));
   }
 
@@ -177,7 +256,7 @@ export function planSync(source, target, options = {}) {
   const clash = [];
   const adopted = [];
   for (const n of skills) {
-    const dest = resolveSafeSkillPath(target, n);
+    const dest = resolveSafeSkillPath(target, n, source);
     if (!fs.existsSync(dest)) {
       copy.push(n);
     } else if (!Object.hasOwn(manifest, n)) {
@@ -196,11 +275,15 @@ export function planSync(source, target, options = {}) {
 }
 
 export function applySync(source, target, plan) {
-  // 执行删除与复制前再次校验所有目标路径边界
-  const targetsToRemove = [...plan.copy, ...plan.remove].map((n) => resolveSafeSkillPath(target, n));
-  const copyPairs = plan.copy.map((n) => [path.join(source, n), resolveSafeSkillPath(target, n)]);
+  // 执行任何写入或删除前再次校验真实物理路径重叠与边界
+  assertPathsDisjoint(source, target);
+  const manifestPath = resolveSafeManifestPath(target, source);
+  const targetsToRemove = [...plan.copy, ...plan.remove].map((n) => resolveSafeSkillPath(target, n, source));
+  const copyPairs = plan.copy.map((n) => [path.join(source, n), resolveSafeSkillPath(target, n, source)]);
 
   fs.mkdirSync(target, { recursive: true });
+  // 创建目录后再复核一次真实路径不重叠
+  assertPathsDisjoint(source, target);
   for (const dest of targetsToRemove) removeDir(dest);
   for (const [srcDir, destDir] of copyPairs) fs.cpSync(srcDir, destDir, { recursive: true });
 
@@ -209,7 +292,7 @@ export function applySync(source, target, plan) {
   for (const n of Object.keys(plan.hashes)) {
     if (!clashSet.has(n)) managed[n] = plan.hashes[n];
   }
-  fs.writeFileSync(path.join(target, MANIFEST), `${JSON.stringify({ skills: managed }, null, 2)}\n`);
+  fs.writeFileSync(manifestPath, `${JSON.stringify({ skills: managed }, null, 2)}\n`);
 }
 
 function parseArgs(argv) {

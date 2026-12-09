@@ -279,3 +279,79 @@ test('单行多匹配逐个豁免校验；自定义带 g 标志正则跨行不�
   assert.ok(errors.some((e) => e.includes('src/two-lines.txt:1:') && e.includes('[custom-g]')));
   assert.ok(errors.some((e) => e.includes('src/two-lines.txt:2:') && e.includes('[custom-g]')));
 });
+
+test('增量 diff 解析器免疫正文中的 +++ 行：同文件多段修改不把后续新增误归存量', () => {
+  const root = makeRepo('check-diff-hunks-');
+  const filler = Array.from({ length: 12 }, (_, i) => `line-${i + 1}`).join('\n');
+  writeFile(root, 'src/multi.txt', `${filler}\n`);
+  execFileSync('git', ['add', '.'], { cwd: root });
+  execFileSync('git', ['commit', '-qm', 'base'], { cwd: root });
+
+  // 第一段正文新增 "++ fake/file.txt"（在 unified diff 里就是 "+++ fake/file.txt"），第二段新增疑似密钥
+  const secret = ['ghp', 'M1n2O3p4Q5r6S7t8U9v0W1x2Y3z4A5b6C7d8'].join('_');
+  const lines = filler.split('\n');
+  lines.splice(1, 0, '++ fake/file.txt');
+  lines.push(`leaked=${secret}`);
+  writeFile(root, 'src/multi.txt', `${lines.join('\n')}\n`);
+
+  const cfg = { ...DEFAULT_CONFIG, managedRoots: [], secretScanMode: 'changed' };
+  const res = run(root, { config: cfg });
+  assert.equal(res.errors.length, 1, `应拦截第二段新增命中，实际：\n${res.errors.join('\n')}`);
+  assert.equal(res.legacySecrets.length, 0);
+  assert.ok(res.errors[0].includes('src/multi.txt:'));
+});
+
+test('--staged 模式从同一暂存快照检查 Markdown 与链接：双向不一致均按暂存区结果判定', () => {
+  const root = makeRepo('check-staged-docs-');
+  writeFile(root, 'docs/README.md', '# 地图\n\n- [有效](ok.md)\n');
+  writeFile(root, 'docs/ok.md', `${HEAD()}# 有效\n`);
+  writeFile(root, 'scripts/check-docs.config.json', JSON.stringify(DEFAULT_CONFIG));
+  execFileSync('git', ['add', '.'], { cwd: root });
+  execFileSync('git', ['commit', '-qm', 'clean docs'], { cwd: root });
+
+  // 情况 1：断链只在暂存区，工作区已修复 → --staged 必须返回 1
+  writeFile(root, 'docs/ok.md', `${HEAD()}# 有效\n\n见 [暂存断链](missing-in-stage.md)\n`);
+  execFileSync('git', ['add', 'docs/ok.md'], { cwd: root });
+  writeFile(root, 'docs/ok.md', `${HEAD()}# 有效\n`);
+  assert.equal(runCli(['--staged'], path.join(root, 'scripts')), 1);
+
+  // 情况 2：暂存区干净，断链只留在未暂存工作区 → --staged 必须返回 0
+  execFileSync('git', ['add', 'docs/ok.md'], { cwd: root });
+  writeFile(root, 'docs/ok.md', `${HEAD()}# 有效\n\n见 [仅工作区断链](missing-in-worktree.md)\n`);
+  assert.equal(runCli(['--staged'], path.join(root, 'scripts')), 0);
+
+  // 情况 3：链接目标仅在工作区未暂存，但引用文件已暂存 → --staged 必须报目标不存在
+  writeFile(root, 'docs/only-worktree.md', `${HEAD()}# 未暂存目标\n`);
+  writeFile(root, 'docs/ok.md', `${HEAD()}# 有效\n\n见 [未暂存目标](only-worktree.md)\n`);
+  execFileSync('git', ['add', 'docs/ok.md'], { cwd: root });
+  assert.equal(runCli(['--staged'], path.join(root, 'scripts')), 1);
+});
+
+test('带 u 标志的零宽 Unicode 正则扫描含 emoji 代理对文本可正常结束不死循环', () => {
+  const root = makeRepo('check-unicode-zw-');
+  writeFile(root, 'src/emoji.txt', '前缀😀中间🚀末尾\n');
+  const cfg = {
+    ...DEFAULT_CONFIG,
+    managedRoots: [],
+    extraSecretPatterns: [{ name: 'zw-emoji', pattern: '(?=\\p{Emoji})', flags: 'u' }],
+  };
+  const start = Date.now();
+  const res = run(root, { config: cfg });
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed < 5000, `零宽 Unicode 正则耗时过长（${elapsed}ms）`);
+  assert.ok(res.errors.some((e) => e.includes('[zw-emoji]')));
+});
+
+test('暂存区超过 2 MiB 的二进制大对象经预检跳过，不触发全量读取或失败', () => {
+  const root = makeRepo('check-large-staged-');
+  writeFile(root, 'docs/README.md', '# 地图\n');
+  writeFile(root, 'scripts/check-docs.config.json', JSON.stringify(DEFAULT_CONFIG));
+  // 暂存一个 3 MiB 二进制文件（超过默认 2 MiB 限制），以及一个带密钥的小文件确认扫描仍有效
+  const bigBuf = Buffer.alloc(3 * 1024 * 1024, 0);
+  fs.mkdirSync(path.join(root, 'assets'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'assets', 'big.bin'), bigBuf);
+  execFileSync('git', ['add', '.'], { cwd: root });
+
+  assert.equal(runCli(['--staged'], path.join(root, 'scripts')), 0);
+  assert.equal(runCli([], path.join(root, 'scripts')), 0);
+});

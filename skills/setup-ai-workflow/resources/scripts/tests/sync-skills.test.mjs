@@ -189,3 +189,31 @@ test('原型属性同名技能（constructor）按自有键判定：未登记进
   applySync(src, dst, p2);
   assert.ok(!fs.existsSync(path.join(dst, 'constructor')));
 });
+
+test('真实路径重叠（Windows junction / symlink）中止同步且绝不删除源技能或外部目录', () => {
+  const dir = makeTmpDir('sync-junction-');
+  initGitRepo(dir);
+  const src = path.join(dir, 'skills');
+  const claudeDir = path.join(dir, '.claude');
+  const dst = path.join(claudeDir, 'skills');
+  writeFile(src, 'alpha/SKILL.md', '# precious source skill\n');
+  fs.mkdirSync(claudeDir, { recursive: true });
+
+  // 场景 1：.claude/skills 为指向源 skills/ 的 junction/symlink
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  fs.symlinkSync(src, dst, linkType);
+  assert.throws(() => planSync(src, dst), /真实路径重叠/);
+  assert.throws(() => planSync(src, dst, { adopt: ['alpha'] }), /真实路径重叠/);
+  assert.equal(runCli(['--adopt', 'alpha'], path.join(dir, 'scripts')), 1);
+  assert.equal(fs.readFileSync(path.join(src, 'alpha/SKILL.md'), 'utf8'), '# precious source skill\n');
+
+  // 场景 2：目标子技能目录本身是 junction 指向外部目录，禁止删除外部目录内容
+  fs.unlinkSync(dst);
+  fs.mkdirSync(dst, { recursive: true });
+  const outside = path.join(dir, 'outside-dir');
+  writeFile(outside, 'keep.txt', 'do not delete\n');
+  fs.symlinkSync(outside, path.join(dst, 'alpha'), linkType);
+  assert.throws(() => planSync(src, dst, { adopt: ['alpha'] }), /越过目标目录边界|符号链接/);
+  assert.equal(runCli(['--adopt', 'alpha'], path.join(dir, 'scripts')), 1);
+  assert.equal(fs.readFileSync(path.join(outside, 'keep.txt'), 'utf8'), 'do not delete\n');
+});
