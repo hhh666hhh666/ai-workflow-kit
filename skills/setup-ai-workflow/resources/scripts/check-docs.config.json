@@ -1,0 +1,14 @@
+{
+  "managedRoots": ["docs"],
+  "checkLinksScope": "all",
+  "stalePhrases": ["本分支", "本轮"],
+  "hypeWords": ["彻底", "极致", "铁律", "爆款"],
+  "agentsMaxBytes": 8192,
+  "exempt": {
+    "docs/README.md": ["stale", "hype"]
+  },
+  "secretScanMode": "all",
+  "secretScanSkip": [],
+  "secretAllowlist": [],
+  "extraSecretPatterns": []
+}
